@@ -1,3 +1,4 @@
+const fs = require("fs");
 const http = require("http");
 const path = require("path");
 const crypto = require("crypto");
@@ -5,9 +6,9 @@ const express = require("express");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 3000;
-const ESP32_SHARED_SECRET = process.env.ESP32_SECRET || "smartbuilding-esp32-key";
+const DEVICES_FILE = path.join(__dirname, "devices.json");
 
-// Usuarios registrados (en producción usar hash + DB)
+// Usuarios registrados
 const USERS = {
   dpto1: { username: "dpto1", pin: "1111", role: "owner", dept: "dpto1", label: "Dueño Dpto 1" },
   dpto2: { username: "dpto2", pin: "2222", role: "owner", dept: "dpto2", label: "Dueño Dpto 2" },
@@ -15,10 +16,31 @@ const USERS = {
   admin: { username: "admin", pin: "0000", role: "admin", dept: "all",   label: "Administrador" }
 };
 
-// Sesiones activas: token -> user
 const sessions = new Map();
 
-// Estado canónico del edificio
+// Cargar dispositivos aprobados desde disco (persiste entre reinicios)
+function loadApprovedDevices() {
+  try {
+    if (fs.existsSync(DEVICES_FILE)) {
+      return JSON.parse(fs.readFileSync(DEVICES_FILE, "utf8"));
+    }
+  } catch (err) {
+    console.error("[Devices] Error leyendo devices.json:", err.message);
+  }
+  return {};
+}
+
+function saveApprovedDevices(data) {
+  try {
+    fs.writeFileSync(DEVICES_FILE, JSON.stringify(data, null, 2));
+  } catch (err) {
+    console.error("[Devices] Error guardando devices.json:", err.message);
+  }
+}
+
+const approvedDevices = loadApprovedDevices(); // { deviceId: { deviceId, deviceName, approvedAt } }
+const pendingEsp32Sockets = new Map();       // deviceId -> { ws, deviceId, deviceName, ip, connectedAt }
+
 const buildingState = {
   lights: {
     dpto1: { sala: false, dormitorio: false, bano: false },
@@ -38,7 +60,11 @@ const buildingState = {
   },
   devices: {
     esp32Online: false,
-    camIp: process.env.ESP32_CAM_IP || ""
+    activeDeviceName: null,
+    activeDeviceId: null,
+    camIp: process.env.ESP32_CAM_IP || "",
+    pending: [],
+    approved: Object.values(approvedDevices)
   }
 };
 
@@ -46,7 +72,6 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "..", "frontend")));
 
-// Endpoint de autenticación
 app.post("/api/login", (req, res) => {
   const { username, pin } = req.body || {};
   const user = USERS[String(username || "").toLowerCase()];
@@ -72,7 +97,6 @@ app.post("/api/logout", (req, res) => {
   res.json({ ok: true });
 });
 
-// Fallback SPA
 app.get("*", (_req, res) => {
   res.sendFile(path.join(__dirname, "..", "frontend", "index.html"));
 });
@@ -81,12 +105,18 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 let esp32Socket = null;
-const clientSockets = new Map(); // ws -> sessionUser
+const clientSockets = new Map();
 
-/**
- * Filtra el estado del edificio según el rol del usuario.
- * Garantiza privacidad estricta entre departamentos.
- */
+function syncPendingList() {
+  buildingState.devices.pending = Array.from(pendingEsp32Sockets.values()).map((d) => ({
+    deviceId: d.deviceId,
+    deviceName: d.deviceName,
+    ip: d.ip,
+    connectedAt: d.connectedAt
+  }));
+  buildingState.devices.approved = Object.values(approvedDevices);
+}
+
 function filterStateForUser(user) {
   const allowedLights = {
     escaleras: buildingState.lights.escaleras
@@ -112,6 +142,7 @@ function filterStateForUser(user) {
 }
 
 function broadcastToClients() {
+  syncPendingList();
   for (const [ws, user] of clientSockets.entries()) {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(filterStateForUser(user)));
@@ -136,44 +167,92 @@ function sendToEsp32(payload) {
   return false;
 }
 
+function activateApprovedEsp32(ws, deviceId, deviceName) {
+  if (esp32Socket && esp32Socket !== ws && esp32Socket.readyState === WebSocket.OPEN) {
+    esp32Socket.close(4002, "Replaced by newer connection");
+  }
+
+  esp32Socket = ws;
+  buildingState.devices.esp32Online = true;
+  buildingState.devices.activeDeviceId = deviceId;
+  buildingState.devices.activeDeviceName = deviceName;
+
+  console.log(`[WS] ESP32 Autorizado conectado: ${deviceName} (${deviceId})`);
+
+  sendToEsp32({
+    type: "sync",
+    lights: buildingState.lights,
+    actuators: buildingState.actuators
+  });
+
+  broadcastToClients();
+  broadcastEventToClients({
+    level: "success",
+    message: `ESP32 "${deviceName}" conectado y autorizado`,
+    timestamp: new Date().toISOString()
+  });
+
+  ws.on("message", (raw) => {
+    try {
+      const msg = JSON.parse(raw.toString());
+      handleEsp32Message(msg);
+    } catch (err) {
+      console.error("[ESP32] JSON inválido:", err.message);
+    }
+  });
+
+  ws.on("close", () => {
+    if (esp32Socket === ws) {
+      esp32Socket = null;
+      buildingState.devices.esp32Online = false;
+      buildingState.devices.activeDeviceId = null;
+      buildingState.devices.activeDeviceName = null;
+      console.log(`[WS] ESP32 desconectado: ${deviceName}`);
+      broadcastToClients();
+    }
+  });
+}
+
 wss.on("connection", (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const clientType = url.searchParams.get("client");
   const token = url.searchParams.get("token");
 
-  // Conexión del ESP32 Principal
+  // Conexión del ESP32 Principal (con flujo de aprobación por nombre)
   if (clientType === "esp32") {
-    if (token !== ESP32_SHARED_SECRET) {
-      ws.close(4001, "Unauthorized ESP32");
+    const deviceId = (url.searchParams.get("deviceId") || "esp32-default").trim();
+    const deviceName = (url.searchParams.get("deviceName") || "SmartTower-ESP32").trim();
+    const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "";
+
+    // Si ya está aprobado, activar de inmediato
+    if (approvedDevices[deviceId]) {
+      approvedDevices[deviceId].deviceName = deviceName;
+      saveApprovedDevices(approvedDevices);
+      activateApprovedEsp32(ws, deviceId, deviceName);
       return;
     }
 
-    esp32Socket = ws;
-    buildingState.devices.esp32Online = true;
-    console.log("[WS] ESP32 Principal conectado");
-    broadcastToClients();
-
-    // Enviar estado actual de luces/actuadores para sincronización inicial
-    sendToEsp32({
-      type: "sync",
-      lights: buildingState.lights,
-      actuators: buildingState.actuators
+    // Si es nuevo, ponerlo en espera de aprobación en la app
+    console.log(`[WS] Nuevo ESP32 pendiente de aprobación: ${deviceName} (${deviceId})`);
+    pendingEsp32Sockets.set(deviceId, {
+      ws,
+      deviceId,
+      deviceName,
+      ip: String(ip).replace("::ffff:", ""),
+      connectedAt: new Date().toISOString()
     });
 
-    ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString());
-        handleEsp32Message(msg);
-      } catch (err) {
-        console.error("[ESP32] JSON inválido:", err.message);
-      }
+    ws.send(JSON.stringify({ type: "pending_approval", message: "Esperando aprobación en la App" }));
+    broadcastToClients();
+    broadcastEventToClients({
+      level: "warning",
+      message: `Nuevo ESP32 detectado: "${deviceName}". Esperando permiso en la App.`,
+      timestamp: new Date().toISOString()
     });
 
     ws.on("close", () => {
-      if (esp32Socket === ws) {
-        esp32Socket = null;
-        buildingState.devices.esp32Online = false;
-        console.log("[WS] ESP32 Principal desconectado");
+      if (pendingEsp32Sockets.has(deviceId) && pendingEsp32Sockets.get(deviceId).ws === ws) {
+        pendingEsp32Sockets.delete(deviceId);
         broadcastToClients();
       }
     });
@@ -188,14 +267,14 @@ wss.on("connection", (ws, req) => {
   }
 
   clientSockets.set(ws, user);
-  console.log(`[WS] Cliente conectado: ${user.username} (${user.label})`);
+  syncPendingList();
   ws.send(JSON.stringify(filterStateForUser(user)));
 
   ws.on("message", (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
       handleClientCommand(ws, user, msg);
-    } catch (err) {
+    } catch {
       ws.send(JSON.stringify({ type: "error", message: "Comando JSON inválido" }));
     }
   });
@@ -260,10 +339,66 @@ function handleEsp32Message(msg) {
 
 function handleClientCommand(ws, user, msg) {
   if (msg.type !== "command") return;
-
   const { action } = msg;
 
-  // 1. Control de luces (con RBAC estricto)
+  // Aprobar un ESP32 pendiente desde la App
+  if (action === "approve_device") {
+    const { deviceId } = msg;
+    const pending = pendingEsp32Sockets.get(deviceId);
+    if (!pending) {
+      ws.send(JSON.stringify({ type: "error", message: "El dispositivo ya no está conectado" }));
+      return;
+    }
+    pendingEsp32Sockets.delete(deviceId);
+    approvedDevices[deviceId] = {
+      deviceId: pending.deviceId,
+      deviceName: pending.deviceName,
+      approvedBy: user.label,
+      approvedAt: new Date().toISOString()
+    };
+    saveApprovedDevices(approvedDevices);
+    activateApprovedEsp32(pending.ws, pending.deviceId, pending.deviceName);
+    return;
+  }
+
+  // Rechazar un ESP32 pendiente
+  if (action === "reject_device") {
+    const { deviceId } = msg;
+    const pending = pendingEsp32Sockets.get(deviceId);
+    if (pending) {
+      pendingEsp32Sockets.delete(deviceId);
+      pending.ws.close(4003, "Rejected by user");
+      broadcastToClients();
+      broadcastEventToClients({
+        level: "warning",
+        message: `Conexión rechazada para "${pending.deviceName}"`,
+        timestamp: new Date().toISOString()
+      });
+    }
+    return;
+  }
+
+  // Revocar permiso de un ESP32 aprobado
+  if (action === "revoke_device") {
+    const { deviceId } = msg;
+    if (approvedDevices[deviceId]) {
+      const name = approvedDevices[deviceId].deviceName;
+      delete approvedDevices[deviceId];
+      saveApprovedDevices(approvedDevices);
+      if (buildingState.devices.activeDeviceId === deviceId && esp32Socket) {
+        esp32Socket.close(4003, "Access revoked");
+      }
+      broadcastToClients();
+      broadcastEventToClients({
+        level: "warning",
+        message: `Permiso revocado para "${name}"`,
+        timestamp: new Date().toISOString()
+      });
+    }
+    return;
+  }
+
+  // Control de luces (RBAC estricto)
   if (action === "set_light") {
     const { dept, room, state } = msg;
     const desired = Boolean(state);
@@ -294,7 +429,6 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
-  // 2. Control de cochera (área común)
   if (action === "set_cochera") {
     const desired = Boolean(msg.state);
     buildingState.actuators.cocheraOpen = desired;
@@ -308,7 +442,6 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
-  // 3. Control de cerrojo puerta principal (área común)
   if (action === "set_cerrojo") {
     const desired = Boolean(msg.state);
     buildingState.actuators.cerrojoUnlocked = desired;
@@ -322,7 +455,6 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
-  // 4. Silenciar / Restablecer alarma de intrusión
   if (action === "silence_alarm") {
     buildingState.security.intruderAlert = false;
     buildingState.security.lastAccessMessage = `Alarma silenciada por ${user.label}`;
@@ -337,18 +469,14 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
-  // 5. Configurar IP de ESP32-CAM
   if (action === "set_cam_ip") {
-    const ip = String(msg.camIp || "").trim();
-    buildingState.devices.camIp = ip;
+    buildingState.devices.camIp = String(msg.camIp || "").trim();
     broadcastToClients();
   }
 }
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`==================================================`);
-  console.log(` Smart Building IoT Server ejecutándose en:`);
-  console.log(` http://localhost:${PORT}`);
-  console.log(` WebSocket ESP32: ws://<TU_IP>:${PORT}/?client=esp32&token=${ESP32_SHARED_SECRET}`);
+  console.log(` SmartTower IoT Server ejecutándose en puerto ${PORT}`);
   console.log(`==================================================`);
 });

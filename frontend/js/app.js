@@ -16,6 +16,8 @@
   const floorBadge = document.getElementById("floor-badge");
   const espDotPing = document.getElementById("esp-dot-ping");
   const espStatusText = document.getElementById("esp-status-text");
+  const espDeviceName = document.getElementById("esp-device-name");
+  const pendingDevicesContainer = document.getElementById("pending-devices-container");
   const logoutBtn = document.getElementById("logout-btn");
 
   const intruderBanner = document.getElementById("intruder-banner");
@@ -306,11 +308,15 @@
       espDotPing.innerHTML = `<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-secondary opacity-75"></span><span class="relative inline-flex rounded-full h-2 w-2 bg-secondary"></span>`;
       espStatusText.textContent = "ESP32 Online";
       espStatusText.className = "font-label-caps text-label-caps text-secondary tracking-wide uppercase";
+      espDeviceName.textContent = state.devices?.activeDeviceName || "Master Node";
     } else {
       espDotPing.innerHTML = `<span class="relative inline-flex rounded-full h-2 w-2 bg-error"></span>`;
       espStatusText.textContent = "ESP32 Offline";
       espStatusText.className = "font-label-caps text-label-caps text-error tracking-wide uppercase";
+      espDeviceName.textContent = "Sin dispositivo";
     }
+
+    renderPendingDevices(state.devices?.pending || []);
 
     if (state.devices?.camIp && !camIpInput.value) {
       camIpInput.value = state.devices.camIp;
@@ -363,6 +369,53 @@
       badgeLockStatus.className = "px-2 py-0.5 rounded-full bg-secondary-container/20 text-secondary font-label-caps text-label-caps uppercase flex items-center gap-1";
       iconLock.textContent = "lock";
       labelUnlockBtn.textContent = "Unlock Door (5s)";
+    }
+  }
+
+  function renderPendingDevices(pendingList) {
+    pendingDevicesContainer.innerHTML = "";
+    if (!pendingList.length) {
+      pendingDevicesContainer.classList.add("hidden");
+      return;
+    }
+
+    pendingDevicesContainer.classList.remove("hidden");
+    for (const dev of pendingList) {
+      const card = document.createElement("div");
+      card.className = "flex flex-col rounded-xl bg-gradient-to-r from-primary-container/20 to-surface-container p-space-md shadow-md gap-space-sm border border-primary-container/40";
+      card.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-space-sm min-w-0">
+            <div class="w-10 h-10 rounded-lg bg-primary-container/25 text-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[22px]">memory</span>
+            </div>
+            <div class="flex flex-col min-w-0">
+              <span class="font-title-md text-title-md text-on-surface truncate">Nuevo ESP32: ${dev.deviceName}</span>
+              <span class="font-body-sm text-body-sm text-on-surface-variant truncate">ID: ${dev.deviceId} • IP: ${dev.ip || "N/A"}</span>
+            </div>
+          </div>
+          <span class="px-2 py-0.5 rounded-full bg-primary-container/20 text-primary font-label-caps text-[10px] uppercase shrink-0">Pendiente</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button class="btn-approve flex-1 h-9 rounded-lg bg-secondary-container text-on-secondary-container font-label-interactive text-label-interactive flex items-center justify-center gap-1 hover:brightness-110 transition-all" type="button">
+            <span class="material-symbols-outlined text-[18px]">check_circle</span>
+            <span>Permitir Conexión</span>
+          </button>
+          <button class="btn-reject h-9 px-3 rounded-lg bg-surface-variant hover:bg-surface-bright text-error font-label-interactive text-label-interactive flex items-center justify-center gap-1 transition-all" type="button">
+            <span class="material-symbols-outlined text-[18px]">cancel</span>
+            <span>Rechazar</span>
+          </button>
+        </div>
+      `;
+
+      card.querySelector(".btn-approve").addEventListener("click", () => {
+        sendCommand({ action: "approve_device", deviceId: dev.deviceId });
+      });
+      card.querySelector(".btn-reject").addEventListener("click", () => {
+        sendCommand({ action: "reject_device", deviceId: dev.deviceId });
+      });
+
+      pendingDevicesContainer.appendChild(card);
     }
   }
 

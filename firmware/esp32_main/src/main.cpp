@@ -6,6 +6,8 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Preferences.h>
+#include <WiFiManager.h>
 #include <SPI.h>
 #include <Wire.h>
 #include <MFRC522.h>
@@ -23,6 +25,14 @@ LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
 Servo servoCochera;
 Servo servoCerrojo;
 WebSocketsClient webSocket;
+Preferences prefs;
+
+// Configuración persistente (editable en el portal WiFiManager)
+String cfgDeviceName = DEFAULT_DEVICE_NAME;
+String cfgWsHost     = DEFAULT_WS_HOST;
+uint16_t cfgWsPort   = DEFAULT_WS_PORT;
+bool cfgUseSsl       = DEFAULT_USE_SSL;
+bool shouldSaveConfig = false;
 
 // ============================================================================
 // ESTADO DEL EDIFICIO
@@ -484,6 +494,11 @@ void applyLightChannel(const String& dept, const String& room, bool val) {
 void handleServerCommand(const JsonDocument& doc) {
   String type = doc["type"] | "";
 
+  if (type == "pending_approval") {
+    showLcdMessage("Esperando", "Permiso en App", 4000);
+    return;
+  }
+
   if (type == "sync") {
     JsonObjectConst lights = doc["lights"];
     if (!lights.isNull()) {
@@ -563,6 +578,66 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   }
 }
 
+void saveConfigCallback() {
+  shouldSaveConfig = true;
+}
+
+String urlEncodeSimple(const String& s) {
+  String out = "";
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (isalnum(c) || c == '-' || c == '_') out += c;
+    else if (c == ' ') out += "%20";
+  }
+  return out;
+}
+
+void setupWifiAndPortal() {
+  prefs.begin("smarttower", false);
+  cfgDeviceName = prefs.getString("devName", DEFAULT_DEVICE_NAME);
+  cfgWsHost     = prefs.getString("wsHost",  DEFAULT_WS_HOST);
+  cfgWsPort     = prefs.getUShort("wsPort",  DEFAULT_WS_PORT);
+  cfgUseSsl     = prefs.getBool("useSsl",    DEFAULT_USE_SSL);
+
+  WiFiManager wm;
+  wm.setSaveConfigCallback(saveConfigCallback);
+  wm.setConfigPortalTimeout(AP_SETUP_TIMEOUT_S);
+
+  char portBuf[8];
+  snprintf(portBuf, sizeof(portBuf), "%u", cfgWsPort);
+  char sslBuf[4];
+  snprintf(sslBuf, sizeof(sslBuf), "%s", cfgUseSsl ? "1" : "0");
+
+  WiFiManagerParameter pDevName("devname", "Nombre del ESP32", cfgDeviceName.c_str(), 32);
+  WiFiManagerParameter pWsHost("wshost", "Host del Servidor (ej. app.onrender.com)", cfgWsHost.c_str(), 64);
+  WiFiManagerParameter pWsPort("wsport", "Puerto (443 nube / 3000 local)", portBuf, 6);
+  WiFiManagerParameter pUseSsl("usessl", "Usar SSL wss:// (1=Si, 0=No)", sslBuf, 2);
+
+  wm.addParameter(&pDevName);
+  wm.addParameter(&pWsHost);
+  wm.addParameter(&pWsPort);
+  wm.addParameter(&pUseSsl);
+
+  showLcdMessage("Portal WiFi:", "SmartTower-Setup");
+  if (!wm.autoConnect(AP_SETUP_SSID)) {
+    Serial.println("[WiFi] Timeout del portal. Operando en modo local autonomo.");
+  }
+
+  if (shouldSaveConfig) {
+    cfgDeviceName = String(pDevName.getValue());
+    cfgWsHost     = String(pWsHost.getValue());
+    cfgWsPort     = (uint16_t)String(pWsPort.getValue()).toInt();
+    cfgUseSsl     = (String(pUseSsl.getValue()) == "1");
+
+    prefs.putString("devName", cfgDeviceName);
+    prefs.putString("wsHost",  cfgWsHost);
+    prefs.putUShort("wsPort",  cfgWsPort);
+    prefs.putBool("useSsl",    cfgUseSsl);
+    Serial.println("[Config] Parametros guardados en NVS.");
+  }
+  prefs.end();
+}
+
 void updateWifiAndWs(unsigned long now) {
   if (WiFi.status() != WL_CONNECTED) {
     if (wsConnected) {
@@ -572,7 +647,7 @@ void updateWifiAndWs(unsigned long now) {
     if (now - lastWifiCheck >= WIFI_RETRY_INTERVAL_MS) {
       lastWifiCheck = now;
       Serial.println("[WiFi] Reconectando...");
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      WiFi.reconnect();
     }
     return;
   }
@@ -614,12 +689,19 @@ void setup() {
   lastReedRaw = stableDoorOpen;
   state.doorOpen = stableDoorOpen;
 
-  // 6. Iniciar Wi-Fi (no bloqueante) y WebSocket
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  // 6. Iniciar Wi-Fi (con Portal Captivo WiFiManager) y WebSocket
+  setupWifiAndPortal();
   lastWifiCheck = millis();
 
-  webSocket.begin(WS_SERVER_HOST, WS_SERVER_PORT, WS_SERVER_PATH);
+  String macId = WiFi.macAddress();
+  macId.replace(":", "");
+  String wsPath = "/?client=esp32&deviceId=" + macId + "&deviceName=" + urlEncodeSimple(cfgDeviceName);
+
+  if (cfgUseSsl) {
+    webSocket.beginSSL(cfgWsHost.c_str(), cfgWsPort, wsPath.c_str());
+  } else {
+    webSocket.begin(cfgWsHost.c_str(), cfgWsPort, wsPath.c_str());
+  }
   webSocket.onEvent(webSocketEvent);
   webSocket.setReconnectInterval(3000);
 

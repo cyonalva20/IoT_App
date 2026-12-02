@@ -4,14 +4,14 @@
 #include <Arduino.h>
 
 // ============================================================================
-// 1. CONFIGURACIÓN WI-FI Y SERVIDOR WEBSOCKET
+// 1. CONFIGURACIÓN POR DEFECTO (Editable sin recompilar vía Portal WiFiManager)
 // ============================================================================
-#define WIFI_SSID           "TU_RED_WIFI"
-#define WIFI_PASSWORD       "TU_PASSWORD_WIFI"
-
-#define WS_SERVER_HOST      "192.168.1.100"   // IP local de tu PC con el backend Node.js
-#define WS_SERVER_PORT      3000
-#define WS_SERVER_PATH      "/?client=esp32&token=smartbuilding-esp32-key"
+#define DEFAULT_DEVICE_NAME "SmartTower-ESP32"
+#define DEFAULT_WS_HOST     "tu-app.onrender.com" // O IP local de tu PC (ej. 192.168.1.100)
+#define DEFAULT_WS_PORT     443                   // 443 para nube (SSL) o 3000 para local
+#define DEFAULT_USE_SSL     true                  // true = wss:// (nube), false = ws:// (local)
+#define AP_SETUP_SSID       "SmartTower-ESP32-Setup"
+#define AP_SETUP_TIMEOUT_S  120                   // Segundos antes de pasar a modo local autónomo
 
 // ============================================================================
 // 2. MAPEO DE PINES DEFINITIVO (ESP32 DevKit WROOM - SIN EXPANSORES)

@@ -348,7 +348,7 @@
                 </span>
                 <span id="esp-status-text" class="font-label-caps text-label-caps text-error tracking-wide uppercase">ESP32 Offline</span>
                 <span class="text-on-surface-variant text-[10px]">•</span>
-                <span class="font-body-sm text-body-sm text-on-surface-variant truncate">Master Node</span>
+                <span id="esp-device-name" class="font-body-sm text-body-sm text-on-surface-variant truncate">Master Node</span>
               </div>
             </div>
           </div>
@@ -358,6 +358,9 @@
             </button>
           </div>
         </div>
+
+        <!-- Pending ESP32 Pairing Requests (shown automatically when a new ESP32 connects) -->
+        <div id="pending-devices-container" class="hidden flex flex-col gap-space-sm"></div>
 
         <!-- Dynamic Intrusion Alert Banner (shown when intruderAlert === true) -->
         <div id="intruder-banner" class="hidden flex flex-col rounded-xl bg-gradient-to-r from-error-container/40 to-surface-container p-space-md shadow-md gap-space-sm border border-error/40">
