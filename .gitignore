@@ -1,0 +1,12 @@
+# Node.js
+node_modules/
+npm-debug.log*
+.env
+
+# PlatformIO / ESP32
+.pio/
+.vscode/
+
+# OS / Editors
+.DS_Store
+Thumbs.db

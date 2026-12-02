@@ -1,0 +1,14 @@
+{
+  "name": "smart-building-iot-backend",
+  "version": "1.0.0",
+  "description": "Servidor en tiempo real WebSocket + Express + RBAC para maqueta Smart Building IoT",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.1",
+    "ws": "^8.18.0"
+  }
+}
