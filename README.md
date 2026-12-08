@@ -113,14 +113,15 @@ Abrir `http://localhost:3000` (o `http://<IP_LOCAL_PC>:3000` desde el celular).
    - **Start Command:** `npm start`
    - Sin variables de entorno obligatorias.
 
-### C. Configuración del ESP32 sin Recompilar (`WiFiManager`)
-1. Al encender el ESP32 en una red nueva, conéctate al Wi-Fi **`SmartTower-ESP32-Setup`**.
-2. En el portal cautivo (`192.168.4.1`), selecciona tu Wi-Fi y configura:
-   - **Nombre del ESP32:** ej. `Torre-Grupo1`
-   - **Host del Servidor:** tu dominio de Render (ej. `iot-app.onrender.com`) o IP local de tu PC.
-   - **Puerto:** `443` (nube) o `3000` (local).
-   - **Usar SSL (`wss://`):** `1` (nube) o `0` (local).
-3. Entra a la App web y pulsa **Permitir Conexión** cuando aparezca el nombre de tu ESP32.
+### C. Pasos para Vincular el ESP32 a la App (Sin Recompilar)
+1. **Sube el firmware al ESP32 (una sola vez):** abre `firmware/esp32_main` en **PlatformIO** y pulsa **Upload** (o en Arduino IDE instala `MFRC522`, `LiquidCrystal_I2C`, `ESP32Servo`, `WebSockets`, `ArduinoJson` y `WiFiManager`).
+2. **Abre la App web (Render o local):** al entrar verás la pantalla previa **Vincular ESP32**, donde aparecen listos tu **Host** (con botón *Copiar*), **Puerto** (`443` nube / `3000` local) y **SSL** (`1` nube / `0` local).
+3. **Conecta el ESP32 al Wi-Fi:**
+   - Enciende el ESP32 (el LCD mostrará `Portal WiFi: / SmartTower-Setup`).
+   - Conéctate desde tu celular a la red **`SmartTower-ESP32-Setup`** (si no abre solo el portal, entra a `192.168.4.1`).
+   - Pulsa **Configure WiFi**, elige tu red (hotspot o Wi-Fi), escribe la contraseña y pega los datos que te mostró la App (**Nombre del ESP32**, **Host**, **Puerto** y **SSL**). Pulsa **Save** (el LCD cambiará a `Esperando / Permiso en App`).
+4. **Autoriza el ESP32 en la App:** vuelve a la pantalla **Vincular ESP32** con Internet normal; en el **Paso 3** aparecerá tu ESP32 con su nombre → pulsa **`Permitir Conexión`**.
+5. **Inicia sesión:** pulsa **`Continuar al Inicio de Sesión`** y entra con tu departamento.
 
 ### Credenciales de Acceso (PWA)
 | Usuario | PIN | Permisos |
