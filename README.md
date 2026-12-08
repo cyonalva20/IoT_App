@@ -1,91 +1,131 @@
-# 🏢 Smart Building IoT — Ecosistema Completo
+# 🏢 SmartTower IoT — Edificio Residencial Inteligente
 
-Sistema integral de domótica, control de acceso y videovigilancia para maqueta de edificio inteligente (**3 departamentos + áreas comunes**), basado en **ESP32 DevKit (WROOM)**, **ESP32-CAM (AI-Thinker)**, servidor **Node.js + WebSockets** y **PWA (Progressive Web App)** en modo oscuro.
-
----
-
-## 1. Arquitectura de Comunicación Recomendada
-
-```
-┌─────────────────────────┐         Wi-Fi / WebSocket (ws://)         ┌──────────────────────────┐
-│   ESP32 Principal       │ ◄───────────────────────────────────────► │   Backend Node.js        │
-│   (WROOM - 10 Luces,    │    JSON en tiempo real (< 30 ms)          │   Express + ws + RBAC    │
-│    RFID, LCD, Reed,     │                                           │   Puerto 3000            │
-│    Buzzer, 2 Servos)    │                                           └────────────┬─────────────┘
-└─────────────────────────┘                                                        │
-                                                                                   │ HTTP + WS (con filtro
-                                                                                   │ estricto por rol/dpto)
-┌─────────────────────────┐         Wi-Fi / HTTP MJPEG Stream                      ▼
-│   ESP32-CAM             │ ────────────────────────────────────────► ┌──────────────────────────┐
-│   (AI-Thinker)          │    http://<IP_CAM>:81/stream              │   PWA Smart Home         │
-│   Puerto 80 / 81        │    http://<IP_CAM>/capture                │   (Móvil / Desktop)      │
-└─────────────────────────┘                                           └──────────────────────────┘
-```
-
-### ¿Por qué WebSockets locales + Node.js?
-1. **Latencia < 30 ms:** Al pulsar un botón en la app, el cambio se refleja en el LED/servo casi instantáneamente (muy por debajo del límite de 1 segundo).
-2. **Operación 100% Autónoma sin Internet:** Si el router/hotspot no tiene salida a Internet, el sistema completo (App + ESP32 + ESP32-CAM) sigue operando en la red local. Además, el ESP32 ejecuta RFID, servos y alarma anti-intrusión de forma local incluso si cae el servidor.
-3. **Privacidad Estricta (RBAC en el Servidor):** El servidor Node.js filtra los mensajes salientes y valida los comandos entrantes según el usuario autenticado. El Dueño del Dpto 1 **nunca** recibe el estado ni puede controlar las luces de los Dptos 2 o 3.
+Sistema IoT completo para la automatización, control de acceso, videovigilancia y gestión de iluminación de una maqueta de edificio residencial (**3 departamentos + áreas comunes**), basado en **ESP32 DevKit WROOM**, **ESP32-CAM (AI-Thinker)**, servidor **Node.js + WebSockets** y **PWA** en modo oscuro.
 
 ---
 
-## 2. Estructura del Proyecto
+## 1. Cumplimiento del Enunciado y Alcance
+
+| Requisito del Proyecto | Estado | Implementación |
+| :--- | :---: | :--- |
+| **Mínimo 3 departamentos independientes** | ✅ | Dpto 1, Dpto 2 y Dpto 3 con control privado por rol (RBAC estricto). |
+| **Iluminación independiente por departamento** | ✅ | 9 canales privados (Sala, Dormitorio, Baño × 3) + 1 canal común (Escaleras). |
+| **Control de acceso RFID en puerta principal** | ✅ | Lector `RC522` (SPI). Valida UID, muestra `"Acceso Permitido"` en LCD y desbloquea cerrojo 5 s. |
+| **Sensor magnético + Alarma anti-intrusión** | ✅ | Reed Switch en `GPIO 34`. Si se abre sin autorización RFID/App, dispara buzzer (`GPIO 25`), LCD `"ALERTA: INTRUSO!"` y alerta en la App. |
+| **Cochera común con servomotor** | ✅ | Servo basculante en `GPIO 13` (`ESP32Servo` con `detach()` automático tras giro). |
+| **Puerta principal común con servomotor** | ✅ | Servo cerrojo en `GPIO 14` (apertura por RFID 5 s o remota desde App). |
+| **Pantalla LCD 16x2 I2C** | ✅ | Muestra estado de red, puerta, mensajes de acceso RFID y alertas. |
+| **Cámara de vigilancia Wi-Fi** | ✅ | `ESP32-CAM` con streaming MJPEG (`/stream` puerto `81`) y captura JPG (`/capture` puerto `80`). |
+| **Operación local sin Internet** | ✅ | Bucle 100% no bloqueante (`millis()`). RFID, LCD, servos y alarma operan localmente sin Wi-Fi ni Internet. |
+| **Control remoto Wi-Fi + Portal Captivo** | ✅ | `WiFiManager` para configurar Wi-Fi/servidor sin recompilar + aprobación del ESP32 por nombre desde la App. |
+
+---
+
+## 2. Arquitectura de Comunicación
+
+```text
+┌─────────────────────────┐      Wi-Fi / WebSocket (ws / wss)      ┌──────────────────────────┐
+│   ESP32 Principal       │ ◄────────────────────────────────────► │   Backend Node.js        │
+│   (WROOM - 10 Luces,    │    JSON en tiempo real (< 30 ms)       │   Express + ws + RBAC    │
+│    RFID, LCD, Reed,     │    + Aprobación por Nombre / MAC       │   Puerto 3000 / 443      │
+│    Buzzer, 2 Servos)    │                                        └────────────┬─────────────┘
+└─────────────────────────┘                                                     │
+                                                                                │ HTTP + WS (con filtro
+┌─────────────────────────┐      Wi-Fi / HTTP MJPEG Stream                      ▼ estricto por dpto)
+│   ESP32-CAM             │ ─────────────────────────────────────► ┌──────────────────────────┐
+│   (AI-Thinker)          │    http://<IP_CAM>:81/stream           │   PWA SmartTower         │
+│   Puerto 80 / 81        │    http://<IP_CAM>/capture             │   (Móvil / Desktop)      │
+└─────────────────────────┘                                        └──────────────────────────┘
+```
+
+---
+
+## 3. Lista de Componentes y Mapeo de Pines (ESP32 WROOM)
+
+### Componentes Utilizados
+1. **ESP32 DevKit (WROOM)** (1) — Controlador principal.
+2. **ESP32-CAM AI-Thinker** (1) — Videovigilancia Wi-Fi.
+3. **Lector RFID RC522** (1) + **3+ Tarjetas/Llaveros RFID**.
+4. **Pantalla LCD 16x2 I2C** (1) — Información al usuario (`0x27` / `0x3F`).
+5. **Sensor Magnético / Reed Switch** (1) — Detección de apertura de puerta (pull-up 10 kΩ a 3.3V).
+6. **Buzzer** (1) — Alarma sonora y feedback.
+7. **Servomotores** (2) — Cochera (`GPIO 13`) y Cerrojo puerta principal (`GPIO 14`).
+8. **LEDs (15+)** con resistencias + **Transistor NPN 2N2222** para los 4 LEDs de escaleras.
+9. Protoboard, cables Dupont, fuente de alimentación 5V, router Wi-Fi y maqueta.
+
+### Pinout Definitivo
+| Subsistema | Canal / Señal | GPIO ESP32 | Notas |
+| :--- | :--- | :---: | :--- |
+| **Dpto 1** | Sala / Dormitorio / Baño | `4` / `16` / `17` | Lógica activa `HIGH` |
+| **Dpto 2** | Sala / Dormitorio / Baño | `26` / `27` / `32` | Lógica activa `HIGH` |
+| **Dpto 3** | Sala / Dormitorio / Baño | `33` / `2` / `12` | `GPIO 2` y `12` inician en `LOW` |
+| **Escaleras** | 4 LEDs (NPN 2N2222) | `15` | `GPIO 15` inicia en `LOW` |
+| **RFID RC522** | `SDA` / `SCK` / `MOSI` / `MISO` | `5` / `18` / `23` / `19` | `RST` conectado fijo a `3.3V` (`255`) |
+| **LCD 16x2** | `SDA` / `SCL` (I2C) | `21` / `22` | Dirección `0x27` |
+| **Seguridad** | Reed Switch / Buzzer | `34` / `25` | `GPIO 34` solo entrada (`HIGH` = Abierta) |
+| **Servos** | Cochera / Cerrojo | `13` / `14` | `detach()` automático tras `650 ms` |
+
+---
+
+## 4. Estructura del Proyecto
 
 ```text
 IOT/
-├── README.md                          # Arquitectura, guía de instalación y uso
-├── backend/                           # Servidor Node.js (Express + WebSockets + RBAC)
+├── README.md
+├── backend/
 │   ├── package.json
-│   └── server.js
+│   └── server.js                      # Express + WebSocket + RBAC + Aprobación de ESP32
 ├── firmware/
-│   ├── esp32_main/                    # Firmware ESP32 DevKit WROOM (PlatformIO + Arduino)
+│   ├── esp32_main/                    # Firmware ESP32 DevKit WROOM (PlatformIO)
 │   │   ├── platformio.ini
-│   │   ├── include/
-│   │   │   └── config.h               # Pines exactos, credenciales Wi-Fi, UIDs RFID
-│   │   └── src/
-│   │       └── main.cpp               # Lógica no bloqueante (millis), servos, alarma, WS
-│   └── esp32_cam/                     # Firmware ESP32-CAM AI-Thinker
+│   │   ├── include/config.h
+│   │   └── src/main.cpp               # WiFiManager, millis(), RFID, LCD, alarma, servos
+│   └── esp32_cam/                     # Firmware ESP32-CAM AI-Thinker (PlatformIO)
 │       ├── platformio.ini
-│       ├── include/
-│       │   ├── camera_pins.h          # Pinout AI-Thinker OV2640
-│       │   └── config.h               # Credenciales Wi-Fi y configuración de stream
-│       └── src/
-│           └── main.cpp               # Servidor HTTP MJPEG (/stream) + snapshot (/capture)
-└── frontend/                          # PWA Responsive (Modo Oscuro Smart Home)
+│       ├── include/camera_pins.h
+│       ├── include/config.h
+│       └── src/main.cpp               # Servidor MJPEG (/stream) + captura (/capture)
+└── frontend/                          # PWA SmartTower (Modo Oscuro)
     ├── index.html
     ├── manifest.json
     ├── sw.js
-    ├── css/
-    │   └── styles.css
-    └── js/
-        └── app.js
+    ├── css/styles.css
+    └── js/app.js
 ```
 
 ---
 
-## 3. Guía Rápida de Puesta en Marcha
+## 5. Puesta en Marcha y Despliegue
 
-### Paso 1: Backend + PWA
+### A. Ejecución Local
 ```bash
 cd backend
 npm install
 npm start
 ```
-El servidor quedará escuchando en `http://<IP_DE_TU_PC>:3000`.
+Abrir `http://localhost:3000` (o `http://<IP_LOCAL_PC>:3000` desde el celular).
 
-### Paso 2: Firmware ESP32 Principal
-1. Edita `firmware/esp32_main/include/config.h` con tu `WIFI_SSID`, `WIFI_PASSWORD`, `WS_SERVER_HOST` (la IP de tu PC) y los UIDs de tus tarjetas RFID.
-2. Compila y sube con **PlatformIO** (o copia `src/main.cpp` y `include/config.h` a Arduino IDE instalando `MFRC522`, `LiquidCrystal_I2C`, `ESP32Servo`, `WebSockets` de Links2004 y `ArduinoJson`).
+### B. Despliegue en la Nube (Render.com)
+1. Subir el repositorio a GitHub.
+2. En Render crear un **Web Service** con:
+   - **Root Directory:** `backend`
+   - **Build Command:** `npm install`
+   - **Start Command:** `npm start`
+   - Sin variables de entorno obligatorias.
 
-### Paso 3: Firmware ESP32-CAM
-1. Edita `firmware/esp32_cam/include/config.h` con tu `WIFI_SSID` y `WIFI_PASSWORD`.
-2. Sube el firmware a la ESP32-CAM y anota la IP que imprime por el Monitor Serie (ej. `192.168.1.55`).
-3. En la PWA, ingresa esa IP en el campo de configuración de cámara (se guarda en `localStorage`) o configúrala como valor por defecto en `backend/server.js`.
+### C. Configuración del ESP32 sin Recompilar (`WiFiManager`)
+1. Al encender el ESP32 en una red nueva, conéctate al Wi-Fi **`SmartTower-ESP32-Setup`**.
+2. En el portal cautivo (`192.168.4.1`), selecciona tu Wi-Fi y configura:
+   - **Nombre del ESP32:** ej. `Torre-Grupo1`
+   - **Host del Servidor:** tu dominio de Render (ej. `iot-app.onrender.com`) o IP local de tu PC.
+   - **Puerto:** `443` (nube) o `3000` (local).
+   - **Usar SSL (`wss://`):** `1` (nube) o `0` (local).
+3. Entra a la App web y pulsa **Permitir Conexión** cuando aparezca el nombre de tu ESP32.
 
-### Credenciales de Prueba (PWA)
-| Usuario | PIN / Contraseña | Permisos |
-| :--- | :--- | :--- |
+### Credenciales de Acceso (PWA)
+| Usuario | PIN | Permisos |
+| :--- | :---: | :--- |
 | `dpto1` | `1111` | Luces Dpto 1 + Áreas Comunes + Cámara |
 | `dpto2` | `2222` | Luces Dpto 2 + Áreas Comunes + Cámara |
 | `dpto3` | `3333` | Luces Dpto 3 + Áreas Comunes + Cámara |
-| `admin` | `0000` | Todos los Dptos + Áreas Comunes + Cámara + Reset Alarma |
+| `admin` | `0000` | Los 3 Dptos + Áreas Comunes + Cámara |
