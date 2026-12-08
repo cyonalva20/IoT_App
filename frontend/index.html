@@ -137,9 +137,82 @@
 <body class="bg-surface font-body-md text-body-md text-on-surface antialiased flex flex-col min-h-screen">
 
   <!-- ===================================================================== -->
+  <!-- VIEW 0: PANTALLA PREVIA DE VINCULACIÓN ESP32 (STITCH DESIGN)          -->
+  <!-- ===================================================================== -->
+  <main id="pairing-view" class="flex flex-col relative w-full bg-surface min-h-screen items-center">
+    <div class="flex flex-col w-full max-w-md px-space-md py-space-lg relative overflow-hidden">
+      <div class="absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-80 rounded-full bg-primary-container/10 blur-3xl pointer-events-none -z-10"></div>
+      <div class="absolute -bottom-24 right-4 w-72 h-72 rounded-full bg-secondary-container/10 blur-3xl pointer-events-none -z-10"></div>
+
+      <!-- Header -->
+      <div class="flex flex-col items-center text-center space-y-space-sm mb-space-lg">
+        <div class="relative flex items-center justify-center w-16 h-16 rounded-xl bg-surface-container-high p-2 shadow-xl">
+          <span class="material-symbols-outlined text-primary text-[36px]" style="font-variation-settings: 'FILL' 1;">developer_board</span>
+        </div>
+        <div>
+          <h1 class="font-headline-lg-mobile text-headline-lg-mobile text-on-surface tracking-tight">Vincular ESP32</h1>
+          <p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Asistente rápido antes de iniciar sesión</p>
+        </div>
+        <div id="pairing-hub-badge" class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-surface-container-high text-on-surface-variant font-label-caps text-label-caps uppercase tracking-wider">
+          <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
+          <span>Buscando ESP32...</span>
+        </div>
+      </div>
+
+      <!-- Panel Principal -->
+      <div class="w-full bg-surface-container/90 backdrop-blur-xl rounded-xl p-space-md shadow-2xl space-y-space-md">
+        <!-- Paso 1 -->
+        <div class="rounded-lg bg-surface-container-low p-space-sm space-y-1">
+          <div class="flex items-center gap-2 text-primary font-label-caps text-label-caps uppercase">
+            <span class="w-5 h-5 rounded-full bg-primary-container text-on-primary-container flex items-center justify-center font-bold">1</span>
+            <span>Conéctate al Wi-Fi del ESP32</span>
+          </div>
+          <p class="font-body-sm text-body-sm text-on-surface-variant pl-7">
+            Enciende tu ESP32 y conéctate desde tu celular a <strong class="text-on-surface">SmartTower-ESP32-Setup</strong> (portal <span class="font-mono text-primary">192.168.4.1</span>).
+          </p>
+        </div>
+
+        <!-- Paso 2: Datos listos para copiar -->
+        <div class="rounded-lg bg-surface-container-low p-space-sm space-y-2">
+          <div class="flex items-center gap-2 text-primary font-label-caps text-label-caps uppercase">
+            <span class="w-5 h-5 rounded-full bg-primary-container text-on-primary-container flex items-center justify-center font-bold">2</span>
+            <span>Ingresa estos datos en el ESP32</span>
+          </div>
+          <div class="grid grid-cols-1 gap-1.5 pl-7 text-body-sm">
+            <div class="flex items-center justify-between bg-surface-container-lowest px-2.5 py-1.5 rounded-lg">
+              <span class="text-on-surface-variant">Host: <strong id="cfg-host-val" class="text-on-surface font-mono"></strong></span>
+              <button id="copy-host-btn" class="text-primary font-label-caps uppercase hover:underline" type="button">Copiar</button>
+            </div>
+            <div class="flex items-center justify-between bg-surface-container-lowest px-2.5 py-1.5 rounded-lg">
+              <span class="text-on-surface-variant">Puerto: <strong id="cfg-port-val" class="text-on-surface font-mono"></strong> · SSL: <strong id="cfg-ssl-val" class="text-on-surface font-mono"></strong></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Paso 3: Detección en vivo y aprobación -->
+        <div class="rounded-lg bg-surface-container-low p-space-sm space-y-2">
+          <div class="flex items-center gap-2 text-secondary font-label-caps text-label-caps uppercase">
+            <span class="w-5 h-5 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center font-bold">3</span>
+            <span>Autoriza tu ESP32 aquí</span>
+          </div>
+          <div id="pairing-live-box" class="space-y-2">
+            <p class="font-body-sm text-body-sm text-on-surface-variant pl-7">Esperando que tu ESP32 se conecte...</p>
+          </div>
+        </div>
+
+        <!-- Botón para ir al Login -->
+        <button id="go-to-login-btn" class="w-full h-12 rounded-lg bg-primary-container text-on-primary-container font-headline-sm text-headline-sm flex items-center justify-center space-x-2 shadow-lg hover:brightness-110 active:scale-[0.99] transition-all" type="button">
+          <span class="material-symbols-outlined text-[20px]">login</span>
+          <span>Continuar al Inicio de Sesión</span>
+        </button>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
   <!-- VIEW 1: LOGIN SCREEN (STITCH DESIGN)                                  -->
   <!-- ===================================================================== -->
-  <main id="login-view" class="flex flex-col relative w-full bg-surface min-h-screen items-center">
+  <main id="login-view" class="hidden flex flex-col relative w-full bg-surface min-h-screen items-center">
     <div class="flex flex-col w-full max-w-md px-space-md py-space-lg relative overflow-hidden">
       <!-- Ambient Atmospheric Blooms -->
       <div class="absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-80 rounded-full bg-primary-container/10 blur-3xl pointer-events-none -z-10"></div>
@@ -158,7 +231,7 @@
           <h1 class="font-headline-lg-mobile text-headline-lg-mobile text-on-surface tracking-tight">SmartTower IoT</h1>
           <p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Smart Building Resident Portal</p>
         </div>
-        <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-secondary/10 text-secondary font-label-caps text-label-caps uppercase tracking-wider">
+        <div id="login-hub-badge" class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-secondary/10 text-secondary font-label-caps text-label-caps uppercase tracking-wider">
           <span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>
           <span>Building Hub: Ready</span>
         </div>
@@ -284,6 +357,10 @@
           <button id="passkey-btn" class="w-full py-2 rounded-lg bg-surface-container-low hover:bg-surface-container-high text-on-surface font-label-interactive text-label-interactive flex items-center justify-center space-x-2 transition-colors" type="button">
             <span class="material-symbols-outlined text-[18px] text-secondary">fingerprint</span>
             <span>Fast Resident Passkey</span>
+          </button>
+          <button id="open-pairing-btn" class="w-full py-2 rounded-lg bg-surface-container-low hover:bg-surface-container-high text-primary font-label-interactive text-label-interactive flex items-center justify-center space-x-2 transition-colors" type="button">
+            <span class="material-symbols-outlined text-[18px]">developer_board</span>
+            <span>Vincular / Configurar ESP32</span>
           </button>
         </div>
       </div>

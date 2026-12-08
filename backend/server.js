@@ -97,6 +97,32 @@ app.post("/api/logout", (req, res) => {
   res.json({ ok: true });
 });
 
+// Endpoints públicos para la pantalla guiada de vinculación ESP32 (no exponen datos privados de dptos)
+app.get("/api/pairing/status", (_req, res) => {
+  syncPendingList();
+  res.json({
+    esp32Online: buildingState.devices.esp32Online,
+    activeDeviceName: buildingState.devices.activeDeviceName,
+    activeDeviceId: buildingState.devices.activeDeviceId,
+    pending: buildingState.devices.pending
+  });
+});
+
+app.post("/api/pairing/approve", (req, res) => {
+  const { deviceId } = req.body || {};
+  const result = approvePendingDevice(deviceId, "Asistente de Vinculación");
+  if (!result.ok) {
+    return res.status(404).json({ error: result.error });
+  }
+  return res.json({ ok: true });
+});
+
+app.post("/api/pairing/reject", (req, res) => {
+  const { deviceId } = req.body || {};
+  rejectPendingDevice(deviceId);
+  return res.json({ ok: true });
+});
+
 app.get("*", (_req, res) => {
   res.sendFile(path.join(__dirname, "..", "frontend", "index.html"));
 });
@@ -337,44 +363,53 @@ function handleEsp32Message(msg) {
   }
 }
 
+function approvePendingDevice(deviceId, actorLabel) {
+  const pending = pendingEsp32Sockets.get(deviceId);
+  if (!pending) {
+    return { ok: false, error: "El dispositivo ya no está conectado" };
+  }
+  pendingEsp32Sockets.delete(deviceId);
+  approvedDevices[deviceId] = {
+    deviceId: pending.deviceId,
+    deviceName: pending.deviceName,
+    approvedBy: actorLabel,
+    approvedAt: new Date().toISOString()
+  };
+  saveApprovedDevices(approvedDevices);
+  activateApprovedEsp32(pending.ws, pending.deviceId, pending.deviceName);
+  return { ok: true };
+}
+
+function rejectPendingDevice(deviceId) {
+  const pending = pendingEsp32Sockets.get(deviceId);
+  if (pending) {
+    pendingEsp32Sockets.delete(deviceId);
+    pending.ws.close(4003, "Rejected by user");
+    broadcastToClients();
+    broadcastEventToClients({
+      level: "warning",
+      message: `Conexión rechazada para "${pending.deviceName}"`,
+      timestamp: new Date().toISOString()
+    });
+  }
+}
+
 function handleClientCommand(ws, user, msg) {
   if (msg.type !== "command") return;
   const { action } = msg;
 
   // Aprobar un ESP32 pendiente desde la App
   if (action === "approve_device") {
-    const { deviceId } = msg;
-    const pending = pendingEsp32Sockets.get(deviceId);
-    if (!pending) {
-      ws.send(JSON.stringify({ type: "error", message: "El dispositivo ya no está conectado" }));
-      return;
+    const result = approvePendingDevice(msg.deviceId, user.label);
+    if (!result.ok) {
+      ws.send(JSON.stringify({ type: "error", message: result.error }));
     }
-    pendingEsp32Sockets.delete(deviceId);
-    approvedDevices[deviceId] = {
-      deviceId: pending.deviceId,
-      deviceName: pending.deviceName,
-      approvedBy: user.label,
-      approvedAt: new Date().toISOString()
-    };
-    saveApprovedDevices(approvedDevices);
-    activateApprovedEsp32(pending.ws, pending.deviceId, pending.deviceName);
     return;
   }
 
   // Rechazar un ESP32 pendiente
   if (action === "reject_device") {
-    const { deviceId } = msg;
-    const pending = pendingEsp32Sockets.get(deviceId);
-    if (pending) {
-      pendingEsp32Sockets.delete(deviceId);
-      pending.ws.close(4003, "Rejected by user");
-      broadcastToClients();
-      broadcastEventToClients({
-        level: "warning",
-        message: `Conexión rechazada para "${pending.deviceName}"`,
-        timestamp: new Date().toISOString()
-      });
-    }
+    rejectPendingDevice(msg.deviceId);
     return;
   }
 

@@ -1,5 +1,16 @@
 (() => {
-  // DOM Elements - Login
+  // DOM Elements - Pairing Pre-screen & Login
+  const pairingView = document.getElementById("pairing-view");
+  const pairingHubBadge = document.getElementById("pairing-hub-badge");
+  const pairingLiveBox = document.getElementById("pairing-live-box");
+  const cfgHostVal = document.getElementById("cfg-host-val");
+  const cfgPortVal = document.getElementById("cfg-port-val");
+  const cfgSslVal = document.getElementById("cfg-ssl-val");
+  const copyHostBtn = document.getElementById("copy-host-btn");
+  const goToLoginBtn = document.getElementById("go-to-login-btn");
+  const openPairingBtn = document.getElementById("open-pairing-btn");
+  const loginHubBadge = document.getElementById("login-hub-badge");
+
   const loginView = document.getElementById("login-view");
   const dashboardView = document.getElementById("dashboard-view");
   const unitSelector = document.getElementById("unit-selector");
@@ -59,6 +70,7 @@
   let camStreaming = false;
   let currentState = null;
   let lockCountdownTimer = null;
+  let pairingPollTimer = null;
 
   const DEMO_PINS = { dpto1: "1111", dpto2: "2222", dpto3: "3333", admin: "0000" };
   const UNIT_META = {
@@ -70,6 +82,119 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
+
+  // =========================================================================
+  // PANTALLA PREVIA DE VINCULACIÓN ESP32
+  // =========================================================================
+  function initPairingInfo() {
+    const isHttps = location.protocol === "https:";
+    const host = location.hostname || "localhost";
+    const port = location.port || (isHttps ? "443" : "3000");
+    cfgHostVal.textContent = host;
+    cfgPortVal.textContent = port;
+    cfgSslVal.textContent = isHttps ? "1" : "0";
+  }
+
+  copyHostBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(cfgHostVal.textContent);
+      copyHostBtn.textContent = "Copiado!";
+      setTimeout(() => (copyHostBtn.textContent = "Copiar"), 1500);
+    } catch {
+      showToast("Copia manualmente: " + cfgHostVal.textContent, "info");
+    }
+  });
+
+  goToLoginBtn.addEventListener("click", () => {
+    pairingView.classList.add("hidden");
+    loginView.classList.remove("hidden");
+  });
+
+  openPairingBtn.addEventListener("click", () => {
+    loginView.classList.add("hidden");
+    pairingView.classList.remove("hidden");
+    pollPairingStatus();
+  });
+
+  async function pollPairingStatus() {
+    if (!dashboardView.classList.contains("hidden")) return;
+    try {
+      const res = await fetch("/api/pairing/status");
+      if (!res.ok) return;
+      const data = await res.json();
+      renderPairingStatus(data);
+    } catch {
+      // Silencioso si el servidor está reiniciando
+    }
+  }
+
+  function renderPairingStatus(data) {
+    if (data.esp32Online) {
+      pairingHubBadge.className = "inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-secondary/15 text-secondary font-label-caps text-label-caps uppercase tracking-wider";
+      pairingHubBadge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span><span>ESP32 Conectado: ${data.activeDeviceName || "Online"}</span>`;
+      loginHubBadge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span><span>ESP32 Online: ${data.activeDeviceName || "Ready"}</span>`;
+    } else {
+      pairingHubBadge.className = "inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-surface-container-high text-on-surface-variant font-label-caps text-label-caps uppercase tracking-wider";
+      pairingHubBadge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span><span>Esperando ESP32...</span>`;
+      loginHubBadge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-primary"></span><span>Sin ESP32 vinculado</span>`;
+    }
+
+    pairingLiveBox.innerHTML = "";
+
+    if (data.pending && data.pending.length > 0) {
+      for (const dev of data.pending) {
+        const card = document.createElement("div");
+        card.className = "rounded-lg bg-surface-container-high p-space-sm border border-primary-container/50 space-y-2";
+        card.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="font-title-md text-title-md text-on-surface truncate">${dev.deviceName}</p>
+              <p class="font-body-sm text-body-sm text-on-surface-variant truncate">MAC: ${dev.deviceId} · IP: ${dev.ip || "N/A"}</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full bg-primary-container/20 text-primary font-label-caps text-[10px] uppercase shrink-0">Nuevo</span>
+          </div>
+          <div class="flex gap-2">
+            <button class="pair-approve flex-1 h-9 rounded-lg bg-secondary-container text-on-secondary-container font-label-interactive text-label-interactive flex items-center justify-center gap-1 hover:brightness-110" type="button">
+              <span class="material-symbols-outlined text-[18px]">check_circle</span>
+              <span>Permitir Conexión</span>
+            </button>
+            <button class="pair-reject h-9 px-3 rounded-lg bg-surface-variant text-error font-label-interactive text-label-interactive" type="button">Rechazar</button>
+          </div>
+        `;
+        card.querySelector(".pair-approve").addEventListener("click", async () => {
+          await fetch("/api/pairing/approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ deviceId: dev.deviceId })
+          });
+          showToast(`ESP32 "${dev.deviceName}" vinculado correctamente`, "success");
+          pollPairingStatus();
+        });
+        card.querySelector(".pair-reject").addEventListener("click", async () => {
+          await fetch("/api/pairing/reject", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ deviceId: dev.deviceId })
+          });
+          pollPairingStatus();
+        });
+        pairingLiveBox.appendChild(card);
+      }
+    } else if (data.esp32Online) {
+      pairingLiveBox.innerHTML = `
+        <div class="flex items-center gap-2 bg-secondary-container/15 text-secondary px-3 py-2 rounded-lg text-body-sm">
+          <span class="material-symbols-outlined text-[18px]">check_circle</span>
+          <span><strong>${data.activeDeviceName}</strong> ya está vinculado y listo.</span>
+        </div>
+      `;
+    } else {
+      pairingLiveBox.innerHTML = `<p class="font-body-sm text-body-sm text-on-surface-variant pl-7">Esperando que tu ESP32 se conecte...</p>`;
+    }
+  }
+
+  initPairingInfo();
+  pollPairingStatus();
+  pairingPollTimer = setInterval(pollPairingStatus, 2500);
 
   // Live clock for CCTV HUD
   setInterval(() => {
@@ -219,7 +344,9 @@
     clearTimeout(reconnectTimer);
     stopCamera();
     dashboardView.classList.add("hidden");
+    pairingView.classList.add("hidden");
     loginView.classList.remove("hidden");
+    pollPairingStatus();
   });
 
   // Bottom Navigation smooth scroll
@@ -243,6 +370,7 @@
   // DASHBOARD & WEBSOCKET
   // =========================================================================
   function enterDashboard() {
+    pairingView.classList.add("hidden");
     loginView.classList.add("hidden");
     dashboardView.classList.remove("hidden");
 
