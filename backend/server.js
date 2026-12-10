@@ -1,18 +1,13 @@
-const fs = require("fs");
-const http = require("http");
 const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+
+const http = require("http");
 const crypto = require("crypto");
 const express = require("express");
 const { WebSocketServer, WebSocket } = require("ws");
 const db = require("./db");
 
 const PORT = process.env.PORT || 3000;
-const DEVICES_FILE = process.env.DATA_DIR
-  ? path.join(process.env.DATA_DIR, "devices.json")
-  : path.join(__dirname, "devices.json");
-
-// Inicializar base de datos persistente y seed inicial
-db.loadDatabase();
 
 // Sesiones activas: token -> { userId, createdAt }
 const sessions = new Map();
@@ -23,41 +18,7 @@ let lastDeniedRfid = {
   timestamp: null
 };
 
-// Historial reciente de eventos en memoria
-const recentEvents = [];
-const MAX_RECENT_EVENTS = 25;
-
-function pushRecentEvent(eventPayload) {
-  recentEvents.unshift(eventPayload);
-  if (recentEvents.length > MAX_RECENT_EVENTS) {
-    recentEvents.length = MAX_RECENT_EVENTS;
-  }
-}
-
-// Cargar dispositivos aprobados desde disco (persiste entre reinicios)
-function loadApprovedDevices() {
-  try {
-    if (fs.existsSync(DEVICES_FILE)) {
-      return JSON.parse(fs.readFileSync(DEVICES_FILE, "utf8"));
-    }
-  } catch (err) {
-    console.error("[Devices] Error leyendo devices.json:", err.message);
-  }
-  return {};
-}
-
-function saveApprovedDevices(data) {
-  try {
-    const dir = path.dirname(DEVICES_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(DEVICES_FILE, JSON.stringify(data, null, 2));
-  } catch (err) {
-    console.error("[Devices] Error guardando devices.json:", err.message);
-  }
-}
-
-const approvedDevices = loadApprovedDevices(); // { deviceId: { deviceId, deviceName, approvedAt } }
-const pendingEsp32Sockets = new Map();       // deviceId -> { ws, deviceId, deviceName, ip, connectedAt }
+const pendingEsp32Sockets = new Map(); // deviceId -> { ws, deviceId, deviceName, ip, connectedAt }
 
 const buildingState = {
   lights: {
@@ -82,15 +43,29 @@ const buildingState = {
     activeDeviceId: null,
     camIp: process.env.ESP32_CAM_IP || "",
     pending: [],
-    approved: Object.values(approvedDevices)
+    approved: []
   }
 };
 
-function getSessionUser(token) {
+async function getSessionUser(token, { fresh = false } = {}) {
   if (!token) return null;
   const session = sessions.get(token);
   if (!session) return null;
-  const user = db.getUserById(session.userId);
+  const user = fresh
+    ? await db.getUserById(session.userId, { fresh: true })
+    : db.getCachedUserById(session.userId);
+  if (!user || !user.active) {
+    sessions.delete(token);
+    return null;
+  }
+  return user;
+}
+
+function getSessionUserSync(token) {
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session) return null;
+  const user = db.getCachedUserById(session.userId);
   if (!user || !user.active) {
     sessions.delete(token);
     return null;
@@ -116,16 +91,21 @@ function formatActorLabel(user) {
   return `${user.name} (${db.formatDepartmentLabel(user.department)})`;
 }
 
-function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  const user = getSessionUser(token);
-  if (!user) {
-    return res.status(401).json({ error: "Sesión inválida o expirada" });
+async function requireAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const user = await getSessionUser(token, { fresh: true });
+    if (!user) {
+      return res.status(401).json({ error: "Sesión inválida o expirada" });
+    }
+    req.authToken = token;
+    req.user = user;
+    next();
+  } catch (err) {
+    console.error("[Auth] Error validando sesión:", err.message);
+    res.status(500).json({ error: "Error verificando sesión en Supabase" });
   }
-  req.authToken = token;
-  req.user = user;
-  next();
 }
 
 function requireAdmin(req, res, next) {
@@ -143,25 +123,30 @@ app.use(express.static(path.join(__dirname, "..", "frontend")));
 // ============================================================================
 // ENDPOINTS DE AUTENTICACIÓN
 // ============================================================================
-app.post("/api/login", (req, res) => {
-  const { username, pin, password } = req.body || {};
-  const credential = pin !== undefined ? pin : password;
-  const check = db.verifyCredentials(username, credential);
+app.post("/api/login", async (req, res) => {
+  try {
+    const { username, pin, password } = req.body || {};
+    const credential = pin !== undefined ? pin : password;
+    const check = await db.verifyCredentials(username, credential);
 
-  if (!check.ok) {
-    if (check.reason === "inactive") {
-      return res.status(403).json({ error: "Usuario desactivado. Contacta al administrador." });
+    if (!check.ok) {
+      if (check.reason === "inactive") {
+        return res.status(403).json({ error: "Usuario desactivado. Contacta al administrador." });
+      }
+      return res.status(401).json({ error: "Usuario o PIN/contraseña incorrecto" });
     }
-    return res.status(401).json({ error: "Usuario o PIN/contraseña incorrecto" });
+
+    const token = crypto.randomBytes(24).toString("hex");
+    sessions.set(token, {
+      userId: check.user.id,
+      createdAt: new Date().toISOString()
+    });
+
+    return res.json({ token, user: toClientUser(check.user) });
+  } catch (err) {
+    console.error("[Login] Error:", err.message);
+    return res.status(500).json({ error: "Error consultando credenciales en Supabase" });
   }
-
-  const token = crypto.randomBytes(24).toString("hex");
-  sessions.set(token, {
-    userId: check.user.id,
-    createdAt: new Date().toISOString()
-  });
-
-  return res.json({ token, user: toClientUser(check.user) });
 });
 
 app.get("/api/me", requireAuth, (req, res) => {
@@ -187,13 +172,18 @@ app.get("/api/pairing/status", (_req, res) => {
   });
 });
 
-app.post("/api/pairing/approve", (req, res) => {
-  const { deviceId } = req.body || {};
-  const result = approvePendingDevice(deviceId, "Asistente de Vinculación");
-  if (!result.ok) {
-    return res.status(404).json({ error: result.error });
+app.post("/api/pairing/approve", async (req, res) => {
+  try {
+    const { deviceId } = req.body || {};
+    const result = await approvePendingDevice(deviceId, "Asistente de Vinculación");
+    if (!result.ok) {
+      return res.status(404).json({ error: result.error });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("[Pairing] Error aprobando dispositivo:", err.message);
+    return res.status(500).json({ error: "Error guardando dispositivo en Supabase" });
   }
-  return res.json({ ok: true });
 });
 
 app.post("/api/pairing/reject", (req, res) => {
@@ -205,98 +195,134 @@ app.post("/api/pairing/reject", (req, res) => {
 // ============================================================================
 // ENDPOINTS REST DE ADMINISTRACIÓN (Solo role === 'admin')
 // ============================================================================
-app.get("/api/admin/users", requireAuth, requireAdmin, (_req, res) => {
-  res.json({
-    users: db.listUsers(),
-    lastDeniedUid: lastDeniedRfid.uid,
-    lastDeniedAt: lastDeniedRfid.timestamp,
-    esp32Online: buildingState.devices.esp32Online
-  });
+app.get("/api/admin/users", requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    const users = await db.listUsers();
+    res.json({
+      users,
+      lastDeniedUid: lastDeniedRfid.uid,
+      lastDeniedAt: lastDeniedRfid.timestamp,
+      esp32Online: buildingState.devices.esp32Online
+    });
+  } catch (err) {
+    console.error("[Admin] Error listando usuarios:", err.message);
+    res.status(500).json({ error: "Error obteniendo usuarios desde Supabase" });
+  }
 });
 
-app.post("/api/admin/users", requireAuth, requireAdmin, (req, res) => {
-  const result = db.createUser(req.body || {});
-  if (!result.ok) {
-    return res.status(result.status || 400).json({ error: result.error });
-  }
+app.post("/api/admin/users", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await db.createUser(req.body || {});
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error });
+    }
 
-  if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
-    lastDeniedRfid = { uid: null, timestamp: null };
-  }
+    if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
+      lastDeniedRfid = { uid: null, timestamp: null };
+    }
 
-  syncRfidToEsp32();
-  broadcastToClients();
-  broadcastEventToClients({
-    level: "success",
-    message: result.user.rfid_uid
-      ? `Admin registró a ${result.user.name} (${db.formatDepartmentLabel(result.user.department)}) con RFID [${result.user.rfid_uid}]`
-      : `Admin creó usuario: ${result.user.name} (${result.user.username})`,
-    timestamp: new Date().toISOString()
-  });
-
-  return res.status(201).json({ user: result.user });
-});
-
-app.put("/api/admin/users/:id", requireAuth, requireAdmin, (req, res) => {
-  const result = db.updateUser(req.params.id, req.body || {}, req.user.id);
-  if (!result.ok) {
-    return res.status(result.status || 400).json({ error: result.error });
-  }
-
-  if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
-    lastDeniedRfid = { uid: null, timestamp: null };
-  }
-
-  enforceSessionsForUser(result.user.id);
-  syncRfidToEsp32();
-  broadcastToClients();
-
-  return res.json({ user: result.user });
-});
-
-app.post("/api/admin/users/:id/release-rfid", requireAuth, requireAdmin, (req, res) => {
-  const result = db.releaseUserRfid(req.params.id);
-  if (!result.ok) {
-    return res.status(result.status || 400).json({ error: result.error });
-  }
-
-  syncRfidToEsp32();
-  broadcastToClients();
-
-  if (result.releasedUid) {
+    syncRfidToEsp32();
+    broadcastToClients();
     broadcastEventToClients({
-      level: "info",
-      message: `Llave RFID [${result.releasedUid}] liberada de ${result.user.name}`,
+      level: "success",
+      message: result.user.rfid_uid
+        ? `Admin registró a ${result.user.name} (${db.formatDepartmentLabel(result.user.department)}) con RFID [${result.user.rfid_uid}]`
+        : `Admin creó usuario: ${result.user.name} (${result.user.username})`,
+      eventType: "admin_user_created",
+      uid: result.user.rfid_uid,
+      userId: result.user.id,
+      department: result.user.department,
       timestamp: new Date().toISOString()
     });
-  }
 
-  return res.json({ user: result.user, releasedUid: result.releasedUid });
+    return res.status(201).json({ user: result.user });
+  } catch (err) {
+    console.error("[Admin] Error creando usuario:", err.message);
+    return res.status(500).json({ error: "Error creando usuario en Supabase" });
+  }
 });
 
-app.delete("/api/admin/users/:id", requireAuth, requireAdmin, (req, res) => {
-  const targetId = Number(req.params.id);
-  const existing = db.getUserById(targetId);
-  const result = db.deleteUser(targetId, req.user.id);
-  if (!result.ok) {
-    return res.status(result.status || 400).json({ error: result.error });
+app.put("/api/admin/users/:id", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await db.updateUser(req.params.id, req.body || {}, req.user.id);
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error });
+    }
+
+    if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
+      lastDeniedRfid = { uid: null, timestamp: null };
+    }
+
+    enforceSessionsForUser(result.user.id);
+    syncRfidToEsp32();
+    broadcastToClients();
+
+    return res.json({ user: result.user });
+  } catch (err) {
+    console.error("[Admin] Error actualizando usuario:", err.message);
+    return res.status(500).json({ error: "Error actualizando usuario en Supabase" });
   }
+});
 
-  enforceSessionsForUser(targetId);
-  syncRfidToEsp32();
-  broadcastToClients();
+app.post("/api/admin/users/:id/release-rfid", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await db.releaseUserRfid(req.params.id);
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error });
+    }
 
-  if (existing) {
-    broadcastEventToClients({
-      level: "warning",
-      message: result.releasedUid
-        ? `Admin eliminó a "${existing.name}" (RFID [${result.releasedUid}] liberada)`
-        : `Admin eliminó usuario "${existing.name}"`,
-      timestamp: new Date().toISOString()
-    });
+    syncRfidToEsp32();
+    broadcastToClients();
+
+    if (result.releasedUid) {
+      broadcastEventToClients({
+        level: "info",
+        message: `Llave RFID [${result.releasedUid}] liberada de ${result.user.name}`,
+        eventType: "rfid_released",
+        uid: result.releasedUid,
+        userId: result.user.id,
+        department: result.user.department,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    return res.json({ user: result.user, releasedUid: result.releasedUid });
+  } catch (err) {
+    console.error("[Admin] Error liberando RFID:", err.message);
+    return res.status(500).json({ error: "Error liberando RFID en Supabase" });
   }
+});
 
-  return res.json({ ok: true, releasedUid: result.releasedUid });
+app.delete("/api/admin/users/:id", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const existing = db.getCachedUserById(targetId);
+    const result = await db.deleteUser(targetId, req.user.id);
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error });
+    }
+
+    enforceSessionsForUser(targetId);
+    syncRfidToEsp32();
+    broadcastToClients();
+
+    if (existing) {
+      broadcastEventToClients({
+        level: "warning",
+        message: result.releasedUid
+          ? `Admin eliminó a "${existing.name}" (RFID [${result.releasedUid}] liberada)`
+          : `Admin eliminó usuario "${existing.name}"`,
+        eventType: "admin_user_deleted",
+        uid: result.releasedUid,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    return res.json({ ok: true, releasedUid: result.releasedUid });
+  } catch (err) {
+    console.error("[Admin] Error eliminando usuario:", err.message);
+    return res.status(500).json({ error: "Error eliminando usuario en Supabase" });
+  }
 });
 
 app.get("/api/admin/rfid/last-scanned", requireAuth, requireAdmin, (_req, res) => {
@@ -332,7 +358,7 @@ function syncPendingList() {
     ip: d.ip,
     connectedAt: d.connectedAt
   }));
-  buildingState.devices.approved = Object.values(approvedDevices);
+  buildingState.devices.approved = db.listApprovedDevices();
 }
 
 function filterStateForUser(user) {
@@ -368,7 +394,7 @@ function filterStateForUser(user) {
       actuators: { ...buildingState.actuators },
       security: { ...buildingState.security },
       devices: devicesPayload,
-      recentEvents: recentEvents.slice(0, 15)
+      recentEvents: db.getRecentLogs(15)
     }
   };
 
@@ -384,7 +410,7 @@ function filterStateForUser(user) {
 }
 
 function enforceSessionsForUser(userId) {
-  const freshUser = db.getUserById(userId);
+  const freshUser = db.getCachedUserById(userId);
   if (!freshUser || !freshUser.active) {
     for (const [token, session] of sessions.entries()) {
       if (session.userId === userId) {
@@ -405,7 +431,7 @@ function enforceSessionsForUser(userId) {
 function broadcastToClients() {
   syncPendingList();
   for (const [ws, meta] of clientSockets.entries()) {
-    const user = getSessionUser(meta.token);
+    const user = getSessionUserSync(meta.token);
     if (!user) {
       clientSockets.delete(ws);
       if (ws.readyState === WebSocket.OPEN) {
@@ -419,15 +445,34 @@ function broadcastToClients() {
   }
 }
 
-function broadcastEventToClients(eventPayload, { onlyAdmin = false } = {}) {
-  if (!onlyAdmin) {
-    pushRecentEvent(eventPayload);
+function broadcastEventToClients(
+  eventPayload,
+  { onlyAdmin = false, persist = true } = {}
+) {
+  const timestamp = eventPayload.timestamp || new Date().toISOString();
+  if (persist) {
+    db.addAccessLog({
+      level: eventPayload.level || "info",
+      message: eventPayload.message || "Evento",
+      eventType: eventPayload.eventType || null,
+      uid: eventPayload.uid || null,
+      userId: eventPayload.userId || null,
+      department: eventPayload.department || null,
+      timestamp
+    }).catch(() => {});
   }
-  const msg = JSON.stringify({ type: "event", ...eventPayload });
+
+  const msg = JSON.stringify({
+    type: "event",
+    level: eventPayload.level || "info",
+    message: eventPayload.message,
+    timestamp
+  });
+
   for (const [ws, meta] of clientSockets.entries()) {
     if (ws.readyState !== WebSocket.OPEN) continue;
     if (onlyAdmin) {
-      const user = getSessionUser(meta.token);
+      const user = getSessionUserSync(meta.token);
       if (!user || user.role !== "admin") continue;
     }
     ws.send(msg);
@@ -472,13 +517,13 @@ function activateApprovedEsp32(ws, deviceId, deviceName) {
     actuators: buildingState.actuators
   });
 
-  // Sincronizar inmediatamente la lista de UIDs RFID desde la base de datos
   syncRfidToEsp32();
 
   broadcastToClients();
   broadcastEventToClients({
     level: "success",
     message: `ESP32 "${deviceName}" conectado y sincronizado`,
+    eventType: "esp32_connected",
     timestamp: new Date().toISOString()
   });
 
@@ -503,79 +548,85 @@ function activateApprovedEsp32(ws, deviceId, deviceName) {
   });
 }
 
-wss.on("connection", (ws, req) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  const clientType = url.searchParams.get("client");
-  const token = url.searchParams.get("token");
+wss.on("connection", async (ws, req) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const clientType = url.searchParams.get("client");
+    const token = url.searchParams.get("token");
 
-  // Conexión del ESP32 Principal (con flujo de aprobación por nombre)
-  if (clientType === "esp32") {
-    const deviceId = (url.searchParams.get("deviceId") || "esp32-default").trim();
-    const deviceName = (url.searchParams.get("deviceName") || "SmartTower-ESP32").trim();
-    const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "";
+    if (clientType === "esp32") {
+      const deviceId = (url.searchParams.get("deviceId") || "esp32-default").trim();
+      const deviceName = (url.searchParams.get("deviceName") || "SmartTower-ESP32").trim();
+      const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "";
 
-    // Si ya está aprobado, activar de inmediato
-    if (approvedDevices[deviceId]) {
-      approvedDevices[deviceId].deviceName = deviceName;
-      saveApprovedDevices(approvedDevices);
-      activateApprovedEsp32(ws, deviceId, deviceName);
+      const approved = db.getApprovedDevice(deviceId);
+      if (approved) {
+        if (approved.deviceName !== deviceName) {
+          db.upsertApprovedDevice({ deviceId, deviceName, approvedBy: approved.approvedBy }).catch((err) =>
+            console.error("[Devices] Error actualizando nombre ESP32:", err.message)
+          );
+        }
+        activateApprovedEsp32(ws, deviceId, deviceName);
+        return;
+      }
+
+      console.log(`[WS] Nuevo ESP32 pendiente de aprobación: ${deviceName} (${deviceId})`);
+      pendingEsp32Sockets.set(deviceId, {
+        ws,
+        deviceId,
+        deviceName,
+        ip: String(ip).replace("::ffff:", ""),
+        connectedAt: new Date().toISOString()
+      });
+
+      ws.send(JSON.stringify({ type: "pending_approval", message: "Esperando aprobación en la App" }));
+      broadcastToClients();
+      broadcastEventToClients({
+        level: "warning",
+        message: `Nuevo ESP32 detectado: "${deviceName}". Esperando permiso en la App.`,
+        eventType: "esp32_pending",
+        timestamp: new Date().toISOString()
+      });
+
+      ws.on("close", () => {
+        if (pendingEsp32Sockets.has(deviceId) && pendingEsp32Sockets.get(deviceId).ws === ws) {
+          pendingEsp32Sockets.delete(deviceId);
+          broadcastToClients();
+        }
+      });
       return;
     }
 
-    // Si es nuevo, ponerlo en espera de aprobación en la app
-    console.log(`[WS] Nuevo ESP32 pendiente de aprobación: ${deviceName} (${deviceId})`);
-    pendingEsp32Sockets.set(deviceId, {
-      ws,
-      deviceId,
-      deviceName,
-      ip: String(ip).replace("::ffff:", ""),
-      connectedAt: new Date().toISOString()
-    });
+    const user = await getSessionUser(token, { fresh: true });
+    if (!user) {
+      ws.close(4001, "Sesión inválida o expirada");
+      return;
+    }
 
-    ws.send(JSON.stringify({ type: "pending_approval", message: "Esperando aprobación en la App" }));
-    broadcastToClients();
-    broadcastEventToClients({
-      level: "warning",
-      message: `Nuevo ESP32 detectado: "${deviceName}". Esperando permiso en la App.`,
-      timestamp: new Date().toISOString()
+    const meta = { token, userId: user.id };
+    clientSockets.set(ws, meta);
+    syncPendingList();
+    ws.send(JSON.stringify(filterStateForUser(user)));
+
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        handleClientCommand(ws, meta, msg);
+      } catch {
+        ws.send(JSON.stringify({ type: "error", message: "Comando JSON inválido" }));
+      }
     });
 
     ws.on("close", () => {
-      if (pendingEsp32Sockets.has(deviceId) && pendingEsp32Sockets.get(deviceId).ws === ws) {
-        pendingEsp32Sockets.delete(deviceId);
-        broadcastToClients();
-      }
+      clientSockets.delete(ws);
     });
-    return;
+  } catch (err) {
+    console.error("[WS] Error en conexión:", err.message);
+    ws.close(1011, "Error interno de servidor");
   }
-
-  // Conexión de cliente Web / PWA
-  const user = getSessionUser(token);
-  if (!user) {
-    ws.close(4001, "Sesión inválida o expirada");
-    return;
-  }
-
-  const meta = { token, userId: user.id };
-  clientSockets.set(ws, meta);
-  syncPendingList();
-  ws.send(JSON.stringify(filterStateForUser(user)));
-
-  ws.on("message", (raw) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      handleClientCommand(ws, meta, msg);
-    } catch {
-      ws.send(JSON.stringify({ type: "error", message: "Comando JSON inválido" }));
-    }
-  });
-
-  ws.on("close", () => {
-    clientSockets.delete(ws);
-  });
 });
 
-function enrichRfidAccessMessage(rawMessage, { eventType = "", explicitUid = "", updateDeniedCache = false } = {}) {
+function enrichRfidAccessEvent(rawMessage, { eventType = "", explicitUid = "", updateDeniedCache = false } = {}) {
   const msgStr = String(rawMessage || "");
   const deniedMatch = msgStr.match(/Intento RFID denegado\s*\(([0-9A-Fa-f\s:-]+)\)/i);
   const grantedMatch = msgStr.match(/Acceso RFID concedido\s*\(([0-9A-Fa-f\s:-]+)\)/i);
@@ -586,7 +637,13 @@ function enrichRfidAccessMessage(rawMessage, { eventType = "", explicitUid = "",
       if (updateDeniedCache) {
         lastDeniedRfid = { uid, timestamp: new Date().toISOString() };
       }
-      return `Intento RFID denegado (${uid})`;
+      return {
+        message: `Intento RFID denegado (${uid})`,
+        eventType: "rfid_denied",
+        uid,
+        userId: null,
+        department: null
+      };
     }
   }
 
@@ -596,13 +653,31 @@ function enrichRfidAccessMessage(rawMessage, { eventType = "", explicitUid = "",
       const owner = db.findActiveUserByRfidUid(uid);
       if (owner) {
         const deptLabel = db.formatDepartmentLabel(owner.department);
-        return `Acceso RFID concedido: ${owner.name} (${deptLabel}) [${uid}]`;
+        return {
+          message: `Acceso RFID concedido: ${owner.name} (${deptLabel}) [${uid}]`,
+          eventType: "rfid_granted",
+          uid,
+          userId: owner.id,
+          department: owner.department
+        };
       }
-      return `Acceso RFID concedido: Tarjeta de respaldo [${uid}]`;
+      return {
+        message: `Acceso RFID concedido: Tarjeta de respaldo [${uid}]`,
+        eventType: "rfid_granted",
+        uid,
+        userId: null,
+        department: null
+      };
     }
   }
 
-  return msgStr;
+  return {
+    message: msgStr,
+    eventType: eventType || null,
+    uid: explicitUid || null,
+    userId: null,
+    department: null
+  };
 }
 
 function handleEsp32Message(msg) {
@@ -633,23 +708,24 @@ function handleEsp32Message(msg) {
         buildingState.security.intruderAlert = msg.security.intruderAlert;
       }
       if (msg.security.lastAccessMessage) {
-        const enriched = enrichRfidAccessMessage(msg.security.lastAccessMessage, {
+        const enriched = enrichRfidAccessEvent(msg.security.lastAccessMessage, {
           updateDeniedCache: false
         });
-        buildingState.security.lastAccessMessage = enriched;
+        buildingState.security.lastAccessMessage = enriched.message;
         buildingState.security.lastAccessTime = new Date().toISOString();
       }
     }
     broadcastToClients();
   } else if (msg.type === "esp32_event") {
-    const enrichedMessage = enrichRfidAccessMessage(msg.message || "Evento del edificio", {
+    const enriched = enrichRfidAccessEvent(msg.message || "Evento del edificio", {
       eventType: msg.eventType || "",
       explicitUid: msg.uid || "",
       updateDeniedCache: true
     });
 
-    buildingState.security.lastAccessMessage = enrichedMessage;
-    buildingState.security.lastAccessTime = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    buildingState.security.lastAccessMessage = enriched.message;
+    buildingState.security.lastAccessTime = nowIso;
 
     if (typeof msg.intruderAlert === "boolean") {
       buildingState.security.intruderAlert = msg.intruderAlert;
@@ -661,25 +737,27 @@ function handleEsp32Message(msg) {
     broadcastToClients();
     broadcastEventToClients({
       level: msg.level || "info",
-      message: enrichedMessage,
-      timestamp: buildingState.security.lastAccessTime
+      message: enriched.message,
+      eventType: enriched.eventType,
+      uid: enriched.uid,
+      userId: enriched.userId,
+      department: enriched.department,
+      timestamp: nowIso
     });
   }
 }
 
-function approvePendingDevice(deviceId, actorLabel) {
+async function approvePendingDevice(deviceId, actorLabel) {
   const pending = pendingEsp32Sockets.get(deviceId);
   if (!pending) {
     return { ok: false, error: "El dispositivo ya no está conectado" };
   }
   pendingEsp32Sockets.delete(deviceId);
-  approvedDevices[deviceId] = {
+  await db.upsertApprovedDevice({
     deviceId: pending.deviceId,
     deviceName: pending.deviceName,
-    approvedBy: actorLabel,
-    approvedAt: new Date().toISOString()
-  };
-  saveApprovedDevices(approvedDevices);
+    approvedBy: actorLabel
+  });
   activateApprovedEsp32(pending.ws, pending.deviceId, pending.deviceName);
   return { ok: true };
 }
@@ -693,14 +771,15 @@ function rejectPendingDevice(deviceId) {
     broadcastEventToClients({
       level: "warning",
       message: `Conexión rechazada para "${pending.deviceName}"`,
+      eventType: "esp32_rejected",
       timestamp: new Date().toISOString()
     });
   }
 }
 
-function handleClientCommand(ws, meta, msg) {
+async function handleClientCommand(ws, meta, msg) {
   if (msg.type !== "command") return;
-  const user = getSessionUser(meta.token);
+  const user = getSessionUserSync(meta.token);
   if (!user) {
     ws.close(4001, "Sesión inválida o expirada");
     return;
@@ -721,9 +800,14 @@ function handleClientCommand(ws, meta, msg) {
     }
 
     if (action === "approve_device") {
-      const result = approvePendingDevice(msg.deviceId, actorLabel);
-      if (!result.ok) {
-        ws.send(JSON.stringify({ type: "error", message: result.error }));
+      try {
+        const result = await approvePendingDevice(msg.deviceId, actorLabel);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: "error", message: result.error }));
+        }
+      } catch (err) {
+        ws.send(JSON.stringify({ type: "error", message: "Error aprobando dispositivo en Supabase" }));
+        console.error("[Devices]", err.message);
       }
       return;
     }
@@ -734,20 +818,24 @@ function handleClientCommand(ws, meta, msg) {
     }
 
     if (action === "revoke_device") {
-      const { deviceId } = msg;
-      if (approvedDevices[deviceId]) {
-        const name = approvedDevices[deviceId].deviceName;
-        delete approvedDevices[deviceId];
-        saveApprovedDevices(approvedDevices);
-        if (buildingState.devices.activeDeviceId === deviceId && esp32Socket) {
-          esp32Socket.close(4003, "Access revoked");
+      try {
+        const removed = await db.removeApprovedDevice(msg.deviceId);
+        if (removed) {
+          if (buildingState.devices.activeDeviceId === msg.deviceId && esp32Socket) {
+            esp32Socket.close(4003, "Access revoked");
+          }
+          broadcastToClients();
+          broadcastEventToClients({
+            level: "warning",
+            message: `Permiso revocado para "${removed.deviceName}" por ${actorLabel}`,
+            eventType: "esp32_revoked",
+            userId: user.id,
+            timestamp: new Date().toISOString()
+          });
         }
-        broadcastToClients();
-        broadcastEventToClients({
-          level: "warning",
-          message: `Permiso revocado para "${name}" por ${actorLabel}`,
-          timestamp: new Date().toISOString()
-        });
+      } catch (err) {
+        ws.send(JSON.stringify({ type: "error", message: "Error revocando dispositivo en Supabase" }));
+        console.error("[Devices]", err.message);
       }
       return;
     }
@@ -778,13 +866,17 @@ function handleClientCommand(ws, meta, msg) {
         type: "error",
         message: `Acceso denegado: tu sesión (${db.formatDepartmentLabel(user.department)}) no tiene permiso para controlar ${db.formatDepartmentLabel(dept)}`
       }));
-      const unauthorizedEvent = {
-        level: "danger",
-        message: `Intento no autorizado bloqueado: ${user.name} (${db.formatDepartmentLabel(user.department)}) intentó accionar ${db.formatDepartmentLabel(dept)}`,
-        timestamp: new Date().toISOString()
-      };
-      pushRecentEvent(unauthorizedEvent);
-      broadcastEventToClients(unauthorizedEvent, { onlyAdmin: true });
+      broadcastEventToClients(
+        {
+          level: "danger",
+          message: `Intento no autorizado bloqueado: ${user.name} (${db.formatDepartmentLabel(user.department)}) intentó accionar ${db.formatDepartmentLabel(dept)}`,
+          eventType: "rbac_blocked",
+          userId: user.id,
+          department: user.department,
+          timestamp: new Date().toISOString()
+        },
+        { onlyAdmin: true, persist: true }
+      );
       return;
     }
 
@@ -794,7 +886,6 @@ function handleClientCommand(ws, meta, msg) {
     return;
   }
 
-  // Áreas comunes permitidas para residentes y admin
   if (action === "set_cochera") {
     const desired = Boolean(msg.state);
     buildingState.actuators.cocheraOpen = desired;
@@ -803,6 +894,9 @@ function handleClientCommand(ws, meta, msg) {
     broadcastEventToClients({
       level: "info",
       message: `${actorLabel} ${desired ? "abrió" : "cerró"} la cochera`,
+      eventType: "cochera",
+      userId: user.id,
+      department: user.department,
       timestamp: new Date().toISOString()
     });
     return;
@@ -816,6 +910,9 @@ function handleClientCommand(ws, meta, msg) {
     broadcastEventToClients({
       level: "info",
       message: `${actorLabel} ${desired ? "desbloqueó" : "bloqueó"} la puerta principal`,
+      eventType: "cerrojo",
+      userId: user.id,
+      department: user.department,
       timestamp: new Date().toISOString()
     });
     return;
@@ -830,12 +927,14 @@ function handleClientCommand(ws, meta, msg) {
     broadcastEventToClients({
       level: "warning",
       message: buildingState.security.lastAccessMessage,
+      eventType: "alarm_silenced",
+      userId: user.id,
+      department: user.department,
       timestamp: buildingState.security.lastAccessTime
     });
     return;
   }
 
-  // Configuración de IP de cámara del sistema (Solo Admin)
   if (action === "set_cam_ip") {
     if (user.role !== "admin") {
       console.warn(`[RBAC WARNING] Usuario "${user.username}" intentó cambiar camIp`);
@@ -850,9 +949,26 @@ function handleClientCommand(ws, meta, msg) {
   }
 }
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`==================================================`);
-  console.log(` SmartTower IoT Server ejecutándose en puerto ${PORT}`);
-  console.log(` Base de datos: ${db.DB_FILE}`);
-  console.log(`==================================================`);
-});
+async function startServer({ port = PORT, customSupabaseClient = null } = {}) {
+  await db.initDatabase(customSupabaseClient);
+  syncPendingList();
+
+  return new Promise((resolve) => {
+    server.listen(port, "0.0.0.0", () => {
+      console.log(`==================================================`);
+      console.log(` SmartTower IoT Server ejecutándose en puerto ${port}`);
+      console.log(` Persistencia: 100% Supabase PostgreSQL`);
+      console.log(`==================================================`);
+      resolve(server);
+    });
+  });
+}
+
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error("[Startup Error]", err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { app, server, startServer };

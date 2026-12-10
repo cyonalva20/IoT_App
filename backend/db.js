@@ -1,8 +1,7 @@
 const fs = require("fs");
 const path = require("path");
+const { createClient } = require("@supabase/supabase-js");
 
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-const DB_FILE = process.env.DB_FILE || path.join(DATA_DIR, "database.json");
 const CONFIG_H_PATH = path.join(__dirname, "..", "firmware", "esp32_main", "include", "config.h");
 
 const VALID_ROLES = ["admin", "resident"];
@@ -19,6 +18,12 @@ const DEPT_FULL_LABELS = {
   dpto2: "Dpto 2 - Segundo Piso",
   dpto3: "Dpto 3 - Tercer Piso"
 };
+
+let supabase = null;
+let usersCache = [];
+let approvedDevicesCache = new Map(); // deviceId -> { deviceId, deviceName, approvedBy, approvedAt }
+let recentLogsCache = [];             // [{ level, message, timestamp, ... }]
+const MAX_RECENT_LOGS = 25;
 
 /**
  * Normaliza un UID RFID ("5ea2fc06", "5E:A2:FC:06", "5e-a2-fc-06")
@@ -64,126 +69,40 @@ function extractSeedUidsFromConfig() {
   }
 }
 
-function ensureDataDir() {
-  const dir = path.dirname(DB_FILE);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-}
-
-function createSeedDatabase() {
-  const now = new Date().toISOString();
-  const seedUids = extractSeedUidsFromConfig();
-  const uid1 = seedUids[0] || "60 19 5D 1B";
-  const uid2 = seedUids[1] || "45 FA 97 AC";
-
-  const seedUsers = [
-    {
-      id: 1,
-      name: "Administrador",
-      username: "admin",
-      pin: "0000",
-      role: "admin",
-      department: null,
-      rfid_uid: null,
-      active: true,
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: 2,
-      name: "Carlos Ruiz",
-      username: "dpto1",
-      pin: "1111",
-      role: "resident",
-      department: "dpto1",
-      rfid_uid: uid1,
-      active: true,
-      createdAt: now,
-      updatedAt: now
-    },
-    {
-      id: 3,
-      name: "Laura Gómez",
-      username: "dpto2",
-      pin: "2222",
-      role: "resident",
-      department: "dpto2",
-      rfid_uid: uid2,
-      active: true,
-      createdAt: now,
-      updatedAt: now
-    }
-  ];
-
+function sanitizeUser(row) {
+  if (!row) return null;
   return {
-    meta: {
-      schemaVersion: 2,
-      nextUserId: seedUsers.length + 1,
-      seededAt: now
-    },
-    users: seedUsers
+    id: Number(row.id),
+    name: row.name,
+    username: row.username,
+    role: row.role,
+    department: row.department || null,
+    rfid_uid: row.rfid_uid || null,
+    active: Boolean(row.active),
+    createdAt: row.created_at || row.createdAt || null,
+    updatedAt: row.updated_at || row.updatedAt || null
   };
 }
 
-let dbState = null;
-
-function saveDatabase() {
-  ensureDataDir();
-  const json = JSON.stringify(dbState, null, 2);
-  const tmpFile = `${DB_FILE}.tmp`;
-  try {
-    fs.writeFileSync(tmpFile, json, "utf8");
-    fs.renameSync(tmpFile, DB_FILE);
-  } catch {
-    fs.writeFileSync(DB_FILE, json, "utf8");
-  }
-}
-
-function loadDatabase() {
-  ensureDataDir();
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-      if (raw && Array.isArray(raw.users) && raw.users.length > 0 && raw.meta?.schemaVersion === 2) {
-        dbState = {
-          meta: {
-            schemaVersion: 2,
-            nextUserId: Number(raw.meta?.nextUserId) || (Math.max(0, ...raw.users.map((u) => u.id || 0)) + 1),
-            seededAt: raw.meta?.seededAt || new Date().toISOString()
-          },
-          users: raw.users
-        };
-        return dbState;
-      }
-    } catch (err) {
-      console.error("[DB] Error leyendo database.json, regenerando seed:", err.message);
-    }
-  }
-
-  dbState = createSeedDatabase();
-  saveDatabase();
-  console.log(`[DB] Base de datos inicializada (esquema 1:1 Usuario-RFID) con ${dbState.users.length} usuarios.`);
-  return dbState;
-}
-
-function getDb() {
-  if (!dbState) loadDatabase();
-  return dbState;
-}
-
-function sanitizeUser(user) {
-  if (!user) return null;
+function mapDeviceRow(row) {
   return {
-    id: user.id,
-    name: user.name,
-    username: user.username,
-    role: user.role,
-    department: user.department,
-    rfid_uid: user.rfid_uid || null,
-    active: Boolean(user.active),
-    createdAt: user.createdAt,
-    updatedAt: user.updatedAt
+    deviceId: row.device_id,
+    deviceName: row.device_name,
+    approvedBy: row.approved_by,
+    approvedAt: row.approved_at
+  };
+}
+
+function mapLogRow(row) {
+  return {
+    id: row.id ? Number(row.id) : undefined,
+    level: row.level || "info",
+    message: row.message,
+    eventType: row.event_type || null,
+    uid: row.uid || null,
+    userId: row.user_id ? Number(row.user_id) : null,
+    department: row.department || null,
+    timestamp: row.created_at || new Date().toISOString()
   };
 }
 
@@ -192,40 +111,171 @@ function formatDepartmentLabel(dept) {
   return DEPT_LABELS[dept] || dept;
 }
 
+function getSupabase() {
+  if (!supabase) {
+    throw new Error("Base de datos Supabase no inicializada. Llama a initDatabase() primero.");
+  }
+  return supabase;
+}
+
+async function refreshUsersCache() {
+  const { data, error } = await getSupabase()
+    .from("users")
+    .select("*")
+    .order("id", { ascending: true });
+  if (error) throw new Error(`[Supabase users] ${error.message}`);
+  usersCache = (data || []).map((r) => ({ ...r, id: Number(r.id) }));
+  return usersCache;
+}
+
+async function refreshDevicesCache() {
+  const { data, error } = await getSupabase()
+    .from("approved_devices")
+    .select("*")
+    .order("approved_at", { ascending: true });
+  if (error) throw new Error(`[Supabase approved_devices] ${error.message}`);
+
+  approvedDevicesCache = new Map();
+  for (const row of data || []) {
+    const dev = mapDeviceRow(row);
+    approvedDevicesCache.set(dev.deviceId, dev);
+  }
+  return listApprovedDevices();
+}
+
+async function refreshAccessLogsCache() {
+  const { data, error } = await getSupabase()
+    .from("access_logs")
+    .select("*")
+    .order("created_at", { ascending: false })
+    .limit(MAX_RECENT_LOGS);
+  if (error) throw new Error(`[Supabase access_logs] ${error.message}`);
+
+  recentLogsCache = (data || []).map(mapLogRow);
+  return recentLogsCache;
+}
+
+async function seedInitialUsersIfEmpty() {
+  if (usersCache.length > 0) return;
+
+  const seedUids = extractSeedUidsFromConfig();
+  const uid1 = seedUids[0] || "60 19 5D 1B";
+  const uid2 = seedUids[1] || "45 FA 97 AC";
+
+  const seedRows = [
+    {
+      name: "Administrador",
+      username: "admin",
+      pin: "0000",
+      role: "admin",
+      department: null,
+      rfid_uid: null,
+      active: true
+    },
+    {
+      name: "Carlos Ruiz",
+      username: "dpto1",
+      pin: "1111",
+      role: "resident",
+      department: "dpto1",
+      rfid_uid: uid1,
+      active: true
+    },
+    {
+      name: "Laura Gómez",
+      username: "dpto2",
+      pin: "2222",
+      role: "resident",
+      department: "dpto2",
+      rfid_uid: uid2,
+      active: true
+    }
+  ];
+
+  const { error } = await getSupabase().from("users").insert(seedRows);
+  if (error) {
+    throw new Error(`[Supabase seed] Error insertando usuarios iniciales: ${error.message}`);
+  }
+
+  await refreshUsersCache();
+  console.log(`[Supabase] Seed inicial creado con ${usersCache.length} usuarios.`);
+}
+
+async function initDatabase(customClient = null) {
+  if (customClient) {
+    supabase = customClient;
+  } else {
+    const url = (process.env.SUPABASE_URL || "").trim();
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+    if (!url || !serviceKey) {
+      throw new Error(
+        "Faltan variables de entorno SUPABASE_URL y/o SUPABASE_SERVICE_ROLE_KEY. Configúralas en backend/.env o en Render."
+      );
+    }
+    supabase = createClient(url, serviceKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false
+      }
+    });
+  }
+
+  await refreshUsersCache();
+  await seedInitialUsersIfEmpty();
+  await refreshDevicesCache();
+  await refreshAccessLogsCache();
+
+  console.log(
+    `[Supabase] Conectado (${usersCache.length} usuarios, ${approvedDevicesCache.size} ESP32 aprobados, ${recentLogsCache.length} logs recientes).`
+  );
+}
+
 // ============================================================================
 // OPERACIONES DE USUARIOS (Relación 1 a 1 estricta Usuario <-> rfid_uid)
 // ============================================================================
-function listUsers() {
-  const db = getDb();
-  return db.users.map(sanitizeUser);
+async function listUsers() {
+  await refreshUsersCache();
+  return usersCache.map(sanitizeUser);
 }
 
-function getUserById(id) {
-  const db = getDb();
+function getCachedUserById(id) {
   const numId = Number(id);
-  const user = db.users.find((u) => u.id === numId);
-  return sanitizeUser(user);
+  const row = usersCache.find((u) => u.id === numId);
+  return sanitizeUser(row);
 }
 
-function getUserByUsername(username) {
-  const db = getDb();
-  const normalized = String(username || "").trim().toLowerCase();
-  const user = db.users.find((u) => u.username.toLowerCase() === normalized);
-  return sanitizeUser(user);
+async function getUserById(id, { fresh = false } = {}) {
+  const numId = Number(id);
+  if (!fresh) {
+    return getCachedUserById(numId);
+  }
+  const { data, error } = await getSupabase()
+    .from("users")
+    .select("*")
+    .eq("id", numId)
+    .maybeSingle();
+  if (error) throw new Error(`[Supabase getUserById] ${error.message}`);
+  if (!data) {
+    usersCache = usersCache.filter((u) => u.id !== numId);
+    return null;
+  }
+  const idx = usersCache.findIndex((u) => u.id === numId);
+  const normalizedRow = { ...data, id: Number(data.id) };
+  if (idx >= 0) usersCache[idx] = normalizedRow;
+  else usersCache.push(normalizedRow);
+  return sanitizeUser(normalizedRow);
 }
 
 function findActiveUserByRfidUid(rawUid) {
-  const db = getDb();
   const uid = normalizeUid(rawUid);
   if (!uid) return null;
-  const user = db.users.find((u) => u.active && u.rfid_uid === uid);
-  return sanitizeUser(user);
+  const row = usersCache.find((u) => Boolean(u.active) && u.rfid_uid === uid);
+  return sanitizeUser(row);
 }
 
 function getActiveAuthorizedUids() {
-  const db = getDb();
   const uids = [];
-  for (const user of db.users) {
+  for (const user of usersCache) {
     if (user.active && user.rfid_uid) {
       uids.push(user.rfid_uid);
     }
@@ -233,17 +283,30 @@ function getActiveAuthorizedUids() {
   return uids;
 }
 
-function verifyCredentials(username, pin) {
-  const db = getDb();
+async function verifyCredentials(username, pin) {
   const normalized = String(username || "").trim().toLowerCase();
-  const user = db.users.find((u) => u.username.toLowerCase() === normalized);
-  if (!user || String(user.pin) !== String(pin || "")) {
+  if (!normalized) return { ok: false, reason: "invalid_credentials" };
+
+  const { data, error } = await getSupabase()
+    .from("users")
+    .select("*")
+    .eq("username", normalized)
+    .maybeSingle();
+
+  if (error) throw new Error(`[Supabase login] ${error.message}`);
+  if (!data || String(data.pin) !== String(pin || "")) {
     return { ok: false, reason: "invalid_credentials" };
   }
-  if (!user.active) {
+  if (!data.active) {
     return { ok: false, reason: "inactive" };
   }
-  return { ok: true, user: sanitizeUser(user) };
+
+  const normalizedRow = { ...data, id: Number(data.id) };
+  const idx = usersCache.findIndex((u) => u.id === normalizedRow.id);
+  if (idx >= 0) usersCache[idx] = normalizedRow;
+  else usersCache.push(normalizedRow);
+
+  return { ok: true, user: sanitizeUser(normalizedRow) };
 }
 
 function validateUserFields(payload, { isUpdate = false } = {}) {
@@ -277,9 +340,10 @@ function validateUserFields(payload, { isUpdate = false } = {}) {
   return errors;
 }
 
-function claimUniqueRfidUid(db, normalizedUid, excludeUserId = null) {
-  const activeOwner = db.users.find(
-    (u) => u.id !== excludeUserId && u.active && u.rfid_uid === normalizedUid
+async function ensureRfidClaimable(normalizedUid, excludeUserId = null) {
+  await refreshUsersCache();
+  const activeOwner = usersCache.find(
+    (u) => u.id !== excludeUserId && Boolean(u.active) && u.rfid_uid === normalizedUid
   );
   if (activeOwner) {
     return {
@@ -289,23 +353,42 @@ function claimUniqueRfidUid(db, normalizedUid, excludeUserId = null) {
     };
   }
 
-  // Si pertenecía a un usuario inactivo, liberarla para mantener unicidad 1:1
-  for (const u of db.users) {
-    if (u.id !== excludeUserId && !u.active && u.rfid_uid === normalizedUid) {
-      u.rfid_uid = null;
-      u.updatedAt = new Date().toISOString();
-    }
+  // Si un usuario inactivo conservaba ese UID, liberarlo en Supabase antes de asignarlo
+  const inactiveHolders = usersCache.filter(
+    (u) => u.id !== excludeUserId && !u.active && u.rfid_uid === normalizedUid
+  );
+  for (const holder of inactiveHolders) {
+    const { error } = await getSupabase()
+      .from("users")
+      .update({ rfid_uid: null, updated_at: new Date().toISOString() })
+      .eq("id", holder.id);
+    if (error) throw new Error(`[Supabase release inactive RFID] ${error.message}`);
   }
+
   return { ok: true };
 }
 
-function createUser(payload) {
-  const db = getDb();
+function mapPgUniqueError(error) {
+  const msg = String(error?.message || "");
+  if (error?.code === "23505") {
+    if (msg.includes("rfid_uid")) {
+      return { ok: false, status: 409, error: "Esta tarjeta RFID ya está asignada a otro usuario." };
+    }
+    if (msg.includes("username")) {
+      return { ok: false, status: 409, error: "Ese nombre de usuario ya existe." };
+    }
+    return { ok: false, status: 409, error: "Conflicto de registro duplicado." };
+  }
+  return null;
+}
+
+async function createUser(payload) {
   const errors = validateUserFields(payload, { isUpdate: false });
   if (errors.length) return { ok: false, status: 400, error: errors[0] };
 
   const username = String(payload.username).trim().toLowerCase();
-  if (db.users.some((u) => u.username.toLowerCase() === username)) {
+  await refreshUsersCache();
+  if (usersCache.some((u) => u.username.toLowerCase() === username)) {
     return { ok: false, status: 409, error: `El usuario "${username}" ya existe.` };
   }
 
@@ -338,43 +421,50 @@ function createUser(payload) {
   }
 
   if (rfidUid && active) {
-    const claim = claimUniqueRfidUid(db, rfidUid, null);
+    const claim = await ensureRfidClaimable(rfidUid, null);
     if (!claim.ok) return claim;
   } else if (!active) {
     rfidUid = null;
   }
 
   const now = new Date().toISOString();
-  const user = {
-    id: db.meta.nextUserId++,
-    name: String(payload.name).trim(),
-    username,
-    pin: String(payload.pin).trim(),
-    role,
-    department,
-    rfid_uid: rfidUid,
-    active,
-    createdAt: now,
-    updatedAt: now
-  };
+  const { data, error } = await getSupabase()
+    .from("users")
+    .insert({
+      name: String(payload.name).trim(),
+      username,
+      pin: String(payload.pin).trim(),
+      role,
+      department,
+      rfid_uid: rfidUid,
+      active,
+      created_at: now,
+      updated_at: now
+    })
+    .select("*")
+    .single();
 
-  db.users.push(user);
-  saveDatabase();
-  return { ok: true, user: sanitizeUser(user) };
+  if (error) {
+    const mapped = mapPgUniqueError(error);
+    if (mapped) return mapped;
+    throw new Error(`[Supabase createUser] ${error.message}`);
+  }
+
+  await refreshUsersCache();
+  return { ok: true, user: sanitizeUser(data) };
 }
 
-function updateUser(id, payload, actorUserId = null) {
-  const db = getDb();
+async function updateUser(id, payload, actorUserId = null) {
   const numId = Number(id);
-  const idx = db.users.findIndex((u) => u.id === numId);
-  if (idx === -1) return { ok: false, status: 404, error: "Usuario no encontrado." };
+  await refreshUsersCache();
+  const current = usersCache.find((u) => u.id === numId);
+  if (!current) return { ok: false, status: 404, error: "Usuario no encontrado." };
 
-  const current = db.users[idx];
   const errors = validateUserFields(payload, { isUpdate: true });
   if (errors.length) return { ok: false, status: 400, error: errors[0] };
 
   const nextRole = payload.role !== undefined ? payload.role : current.role;
-  const nextActive = payload.active !== undefined ? Boolean(payload.active) : current.active;
+  const nextActive = payload.active !== undefined ? Boolean(payload.active) : Boolean(current.active);
 
   let nextDept = current.department;
   if (nextRole === "admin") {
@@ -391,18 +481,18 @@ function updateUser(id, payload, actorUserId = null) {
     return { ok: false, status: 400, error: "No puedes desactivar o quitar el rol admin a tu propia sesión." };
   }
 
-  const activeAdmins = db.users.filter((u) => u.role === "admin" && u.active && u.id !== numId);
+  const activeAdmins = usersCache.filter((u) => u.role === "admin" && u.active && u.id !== numId);
   if (current.role === "admin" && current.active && (!nextActive || nextRole !== "admin") && activeAdmins.length === 0) {
     return { ok: false, status: 400, error: "Debe existir al menos un administrador activo." };
   }
 
+  let nextUsername = current.username;
   if (payload.username !== undefined) {
-    const nextUsername = String(payload.username).trim().toLowerCase();
-    const conflict = db.users.some((u) => u.id !== numId && u.username.toLowerCase() === nextUsername);
+    nextUsername = String(payload.username).trim().toLowerCase();
+    const conflict = usersCache.some((u) => u.id !== numId && u.username.toLowerCase() === nextUsername);
     if (conflict) {
       return { ok: false, status: 409, error: `El usuario "${nextUsername}" ya está en uso.` };
     }
-    current.username = nextUsername;
   }
 
   let nextRfidUid = current.rfid_uid;
@@ -419,7 +509,6 @@ function updateUser(id, payload, actorUserId = null) {
     }
   }
 
-  // Al desactivar un usuario, su llave RFID queda libre automáticamente
   if (!nextActive) {
     nextRfidUid = null;
   } else {
@@ -431,78 +520,216 @@ function updateUser(id, payload, actorUserId = null) {
       };
     }
     if (nextRfidUid) {
-      const claim = claimUniqueRfidUid(db, nextRfidUid, numId);
+      const claim = await ensureRfidClaimable(nextRfidUid, numId);
       if (!claim.ok) return claim;
     }
   }
 
-  if (payload.name !== undefined) current.name = String(payload.name).trim();
+  const updateRow = {
+    name: payload.name !== undefined ? String(payload.name).trim() : current.name,
+    username: nextUsername,
+    role: nextRole,
+    department: nextDept,
+    rfid_uid: nextRfidUid,
+    active: nextActive,
+    updated_at: new Date().toISOString()
+  };
+
   if (payload.pin !== undefined && String(payload.pin).trim() !== "") {
-    current.pin = String(payload.pin).trim();
+    updateRow.pin = String(payload.pin).trim();
   }
-  current.role = nextRole;
-  current.department = nextDept;
-  current.rfid_uid = nextRfidUid;
-  current.active = nextActive;
-  current.updatedAt = new Date().toISOString();
 
-  saveDatabase();
-  return { ok: true, user: sanitizeUser(current) };
+  const { data, error } = await getSupabase()
+    .from("users")
+    .update(updateRow)
+    .eq("id", numId)
+    .select("*")
+    .single();
+
+  if (error) {
+    const mapped = mapPgUniqueError(error);
+    if (mapped) return mapped;
+    throw new Error(`[Supabase updateUser] ${error.message}`);
+  }
+
+  await refreshUsersCache();
+  return { ok: true, user: sanitizeUser(data) };
 }
 
-function releaseUserRfid(id) {
-  const db = getDb();
+async function releaseUserRfid(id) {
   const numId = Number(id);
-  const idx = db.users.findIndex((u) => u.id === numId);
-  if (idx === -1) return { ok: false, status: 404, error: "Usuario no encontrado." };
+  await refreshUsersCache();
+  const current = usersCache.find((u) => u.id === numId);
+  if (!current) return { ok: false, status: 404, error: "Usuario no encontrado." };
 
-  const current = db.users[idx];
-  const releasedUid = current.rfid_uid;
-  current.rfid_uid = null;
-  current.updatedAt = new Date().toISOString();
-  saveDatabase();
-  return { ok: true, releasedUid, user: sanitizeUser(current) };
+  const releasedUid = current.rfid_uid || null;
+  const { data, error } = await getSupabase()
+    .from("users")
+    .update({ rfid_uid: null, updated_at: new Date().toISOString() })
+    .eq("id", numId)
+    .select("*")
+    .single();
+
+  if (error) throw new Error(`[Supabase releaseUserRfid] ${error.message}`);
+
+  await refreshUsersCache();
+  return { ok: true, releasedUid, user: sanitizeUser(data) };
 }
 
-function deleteUser(id, actorUserId = null) {
-  const db = getDb();
+async function deleteUser(id, actorUserId = null) {
   const numId = Number(id);
-  const idx = db.users.findIndex((u) => u.id === numId);
-  if (idx === -1) return { ok: false, status: 404, error: "Usuario no encontrado." };
+  await refreshUsersCache();
+  const target = usersCache.find((u) => u.id === numId);
+  if (!target) return { ok: false, status: 404, error: "Usuario no encontrado." };
 
   if (actorUserId === numId) {
     return { ok: false, status: 400, error: "No puedes eliminar tu propio usuario activo." };
   }
 
-  const target = db.users[idx];
-  const activeAdmins = db.users.filter((u) => u.role === "admin" && u.active && u.id !== numId);
+  const activeAdmins = usersCache.filter((u) => u.role === "admin" && u.active && u.id !== numId);
   if (target.role === "admin" && target.active && activeAdmins.length === 0) {
     return { ok: false, status: 400, error: "No se puede eliminar el último administrador activo." };
   }
 
   const releasedUid = target.rfid_uid || null;
-  db.users.splice(idx, 1);
-  saveDatabase();
+  const { error } = await getSupabase().from("users").delete().eq("id", numId);
+  if (error) throw new Error(`[Supabase deleteUser] ${error.message}`);
+
+  await refreshUsersCache();
   return { ok: true, releasedUid };
 }
 
+// ============================================================================
+// OPERACIONES DE DISPOSITIVOS ESP32 APROBADOS (public.approved_devices)
+// ============================================================================
+function getApprovedDevice(deviceId) {
+  return approvedDevicesCache.get(deviceId) || null;
+}
+
+function listApprovedDevices() {
+  return Array.from(approvedDevicesCache.values());
+}
+
+async function upsertApprovedDevice({ deviceId, deviceName, approvedBy = "App" }) {
+  const existing = approvedDevicesCache.get(deviceId);
+  const row = {
+    device_id: deviceId,
+    device_name: deviceName,
+    approved_by: existing?.approvedBy || approvedBy,
+    approved_at: existing?.approvedAt || new Date().toISOString()
+  };
+
+  const { data, error } = await getSupabase()
+    .from("approved_devices")
+    .upsert(row, { onConflict: "device_id" })
+    .select("*")
+    .single();
+
+  if (error) throw new Error(`[Supabase upsertApprovedDevice] ${error.message}`);
+
+  const mapped = mapDeviceRow(data);
+  approvedDevicesCache.set(mapped.deviceId, mapped);
+  return mapped;
+}
+
+async function removeApprovedDevice(deviceId) {
+  const existing = approvedDevicesCache.get(deviceId);
+  if (!existing) return null;
+
+  const { error } = await getSupabase()
+    .from("approved_devices")
+    .delete()
+    .eq("device_id", deviceId);
+
+  if (error) throw new Error(`[Supabase removeApprovedDevice] ${error.message}`);
+
+  approvedDevicesCache.delete(deviceId);
+  return existing;
+}
+
+// ============================================================================
+// OPERACIONES DE HISTORIAL DE ACCESOS (public.access_logs)
+// ============================================================================
+function getRecentLogs(limit = 15) {
+  return recentLogsCache.slice(0, limit);
+}
+
+async function addAccessLog({
+  level = "info",
+  message,
+  eventType = null,
+  uid = null,
+  userId = null,
+  department = null,
+  timestamp = new Date().toISOString()
+}) {
+  const normalizedLevel = ["info", "success", "warning", "danger"].includes(level) ? level : "info";
+  const localEntry = {
+    level: normalizedLevel,
+    message: String(message || ""),
+    eventType,
+    uid,
+    userId,
+    department,
+    timestamp
+  };
+
+  recentLogsCache.unshift(localEntry);
+  if (recentLogsCache.length > MAX_RECENT_LOGS) {
+    recentLogsCache.length = MAX_RECENT_LOGS;
+  }
+
+  try {
+    const { data, error } = await getSupabase()
+      .from("access_logs")
+      .insert({
+        level: normalizedLevel,
+        message: localEntry.message,
+        event_type: eventType,
+        uid,
+        user_id: userId,
+        department,
+        created_at: timestamp
+      })
+      .select("*")
+      .single();
+
+    if (error) {
+      console.error("[Supabase access_logs] Error guardando log:", error.message);
+      return localEntry;
+    }
+
+    const saved = mapLogRow(data);
+    localEntry.id = saved.id;
+    return saved;
+  } catch (err) {
+    console.error("[Supabase access_logs] Excepción guardando log:", err.message);
+    return localEntry;
+  }
+}
+
 module.exports = {
-  DB_FILE,
   VALID_ROLES,
   VALID_DEPARTMENTS,
   DEPT_LABELS,
   DEPT_FULL_LABELS,
   normalizeUid,
   formatDepartmentLabel,
-  loadDatabase,
+  initDatabase,
   listUsers,
+  getCachedUserById,
   getUserById,
-  getUserByUsername,
   findActiveUserByRfidUid,
   getActiveAuthorizedUids,
   verifyCredentials,
   createUser,
   updateUser,
   releaseUserRfid,
-  deleteUser
+  deleteUser,
+  getApprovedDevice,
+  listApprovedDevices,
+  upsertApprovedDevice,
+  removeApprovedDevice,
+  getRecentLogs,
+  addAccessLog
 };
