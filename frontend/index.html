@@ -240,7 +240,7 @@
       <!-- Main Glassmorphic Panel -->
       <div class="w-full bg-surface-container/90 backdrop-blur-xl rounded-xl p-space-md shadow-2xl relative">
         <div class="flex items-center justify-between mb-space-sm">
-          <span class="font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider">Select Unit</span>
+          <span class="font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider">Acceso Rápido por Unidad</span>
           <span class="font-label-caps text-label-caps text-primary flex items-center space-x-1">
             <span class="material-symbols-outlined text-[14px]">tune</span>
             <span>Mesh Node active</span>
@@ -248,7 +248,7 @@
         </div>
 
         <!-- Quick-Select Unit Cards Grid -->
-        <div class="grid grid-cols-1 gap-2 mb-space-lg" id="unit-selector">
+        <div class="grid grid-cols-1 gap-2 mb-space-md" id="unit-selector">
           <button class="unit-card w-full text-left p-space-sm rounded-lg transition-all duration-200 flex items-center justify-between bg-surface-container-high relative overflow-hidden shadow-sm" data-unit="dpto1" type="button">
             <div class="unit-indicator absolute left-0 top-0 bottom-0 w-1 bg-primary-container"></div>
             <div class="flex items-center space-x-space-sm min-w-0">
@@ -256,10 +256,10 @@
                 <span class="material-symbols-outlined text-[20px]" style="font-variation-settings: 'FILL' 1;">apartment</span>
               </div>
               <div class="truncate">
-                <p class="font-title-md text-title-md text-on-surface truncate">Apartment 1 (Floor 1)</p>
+                <p class="font-title-md text-title-md text-on-surface truncate">Dpto 1 (Primer Piso)</p>
                 <p class="unit-sub font-body-sm text-body-sm text-primary flex items-center space-x-1">
                   <span class="material-symbols-outlined text-[13px]">person</span>
-                  <span>Resident: Unit 101</span>
+                  <span>Usuario: dpto1</span>
                 </p>
               </div>
             </div>
@@ -275,8 +275,8 @@
                 <span class="material-symbols-outlined text-[20px]">door_front</span>
               </div>
               <div class="truncate">
-                <p class="font-title-md text-title-md text-on-surface truncate">Apartment 2 (Floor 2)</p>
-                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Resident: Unit 201</p>
+                <p class="font-title-md text-title-md text-on-surface truncate">Dpto 2 (Segundo Piso)</p>
+                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Usuario: dpto2</p>
               </div>
             </div>
             <div class="unit-check w-6 h-6 rounded-full bg-primary-container flex items-center justify-center text-on-primary-container flex-shrink-0 hidden">
@@ -291,8 +291,8 @@
                 <span class="material-symbols-outlined text-[20px]">door_front</span>
               </div>
               <div class="truncate">
-                <p class="font-title-md text-title-md text-on-surface truncate">Apartment 3 (Floor 3)</p>
-                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Resident: Unit 301</p>
+                <p class="font-title-md text-title-md text-on-surface truncate">Dpto 3 (Tercer Piso)</p>
+                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Disponible para nuevo residente</p>
               </div>
             </div>
             <div class="unit-check w-6 h-6 rounded-full bg-primary-container flex items-center justify-center text-on-primary-container flex-shrink-0 hidden">
@@ -307,8 +307,8 @@
                 <span class="material-symbols-outlined text-[20px]">admin_panel_settings</span>
               </div>
               <div class="truncate">
-                <p class="font-title-md text-title-md text-on-surface truncate">Building Admin</p>
-                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Full Tower Supervision</p>
+                <p class="font-title-md text-title-md text-on-surface truncate">Administrador</p>
+                <p class="unit-sub font-body-sm text-body-sm text-on-surface-variant">Control Total y Usuarios</p>
               </div>
             </div>
             <div class="unit-check w-6 h-6 rounded-full bg-primary-container flex items-center justify-center text-on-primary-container flex-shrink-0 hidden">
@@ -317,9 +317,27 @@
           </button>
         </div>
 
+        <!-- Credenciales (Soporta cualquier usuario registrado en BD) -->
+        <div class="space-y-space-sm mb-space-md">
+          <div>
+            <label for="login-username" class="block font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider mb-1">Usuario</label>
+            <div class="flex items-center gap-2 bg-surface-container-lowest px-3 py-2 rounded-lg border border-surface-variant focus-within:border-primary-container">
+              <span class="material-symbols-outlined text-[18px] text-on-surface-variant">account_circle</span>
+              <input id="login-username" type="text" value="dpto1" autocomplete="username" placeholder="Ej. dpto1, juan.perez, admin" class="bg-transparent text-body-md text-on-surface w-full focus:outline-none" />
+            </div>
+          </div>
+          <div>
+            <label for="login-pin-input" class="block font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider mb-1">PIN o Contraseña</label>
+            <div class="flex items-center gap-2 bg-surface-container-lowest px-3 py-2 rounded-lg border border-surface-variant focus-within:border-primary-container">
+              <span class="material-symbols-outlined text-[18px] text-on-surface-variant">key</span>
+              <input id="login-pin-input" type="password" autocomplete="current-password" placeholder="Ingresa tu PIN o contraseña" class="bg-transparent text-body-md text-on-surface w-full focus:outline-none" />
+            </div>
+          </div>
+        </div>
+
         <!-- 4-Digit Resident PIN Display -->
         <div class="flex flex-col items-center text-center space-y-space-xs mb-space-md">
-          <label class="font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider">Enter 4-digit Resident PIN</label>
+          <label class="font-label-caps text-label-caps text-on-surface-variant uppercase tracking-wider">Teclado Rápido PIN (4 dígitos)</label>
           <div class="flex items-center justify-center space-x-3 py-2 transition-transform" id="pin-indicator-group">
             <div class="w-3.5 h-3.5 rounded-full bg-surface-bright pin-dot transition-all duration-150" id="dot-0"></div>
             <div class="w-3.5 h-3.5 rounded-full bg-surface-bright pin-dot transition-all duration-150" id="dot-1"></div>
@@ -327,7 +345,7 @@
             <div class="w-3.5 h-3.5 rounded-full bg-surface-bright pin-dot transition-all duration-150" id="dot-3"></div>
           </div>
           <p id="login-error" class="font-body-sm text-body-sm text-error hidden"></p>
-          <p class="font-body-sm text-body-sm text-on-surface-variant text-[11px] opacity-75">Demo PINs: 1111 · 2222 · 3333 · 0000</p>
+          <p class="font-body-sm text-body-sm text-on-surface-variant text-[11px] opacity-75">Demo PINs: dpto1 (1111) · dpto2 (2222) · admin (0000)</p>
         </div>
 
         <!-- Tactile Pinpad Matrix -->
@@ -419,7 +437,8 @@
                 <h1 id="welcome-title" class="font-headline-sm text-headline-sm text-on-surface truncate">Welcome, Apt 1</h1>
                 <span id="floor-badge" class="font-label-caps text-label-caps text-on-surface-variant px-1.5 py-0.5 rounded bg-surface-container-lowest shrink-0">FL 1</span>
               </div>
-              <div class="flex items-center gap-1.5 mt-0.5">
+              <div class="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                <span id="session-role-badge" class="font-label-caps text-[10px] text-primary bg-primary-container/15 px-2 py-0.5 rounded uppercase tracking-wider">Residente</span>
                 <span id="esp-dot-ping" class="relative flex h-2 w-2">
                   <span class="relative inline-flex rounded-full h-2 w-2 bg-error"></span>
                 </span>
@@ -598,7 +617,7 @@
 
             <!-- IP Config & Connect Bar -->
             <div class="p-space-sm bg-surface-container flex items-center gap-space-sm">
-              <div class="flex items-center gap-1.5 bg-surface-container-lowest px-3 py-1.5 rounded-lg flex-1">
+              <div id="cam-ip-box" class="flex items-center gap-1.5 bg-surface-container-lowest px-3 py-1.5 rounded-lg flex-1">
                 <span class="material-symbols-outlined text-[16px] text-on-surface-variant">dns</span>
                 <span class="font-label-caps text-label-caps text-on-surface-variant shrink-0">IP:</span>
                 <input id="cam-ip-input" aria-label="Camera Local IP Address" class="bg-transparent font-body-sm text-body-sm text-on-surface focus:outline-none w-full font-mono" placeholder="192.168.1.55" type="text" />
@@ -639,6 +658,99 @@
             </div>
           </div>
         </section>
+
+        <!-- SECTION 4: Gestión de Usuarios y Llaves RFID (Solo Admin) -->
+        <section id="section-admin" class="hidden flex flex-col gap-space-md">
+          <div class="flex items-center justify-between px-0.5 flex-wrap gap-2">
+            <div class="flex items-center gap-2">
+              <span class="material-symbols-outlined text-primary text-[22px]">admin_panel_settings</span>
+              <h2 class="font-headline-sm text-headline-sm text-on-surface">Gestión de Usuarios y Llaves RFID</h2>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="px-2.5 py-1 rounded-full bg-surface-container-high text-on-surface-variant font-label-caps text-label-caps">
+                Usuarios: <strong id="admin-users-count" class="text-on-surface">0</strong> · Llaves: <strong id="admin-rfid-count" class="text-secondary">0</strong>
+              </span>
+              <div class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary-container/15 text-primary">
+                <span class="material-symbols-outlined text-[14px]">verified_user</span>
+                <span class="font-label-caps text-label-caps uppercase">Solo Admin</span>
+              </div>
+            </div>
+          </div>
+
+          <form id="admin-user-form" class="rounded-xl bg-surface-container p-space-md shadow-md space-y-space-sm border border-surface-variant/40">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <h3 id="user-form-title" class="font-title-md text-title-md text-on-surface">Registrar Nuevo Usuario con Llave RFID</h3>
+              <button id="user-form-cancel" class="hidden text-label-caps text-on-surface-variant hover:text-error uppercase" type="button">Cancelar edición</button>
+            </div>
+            <input type="hidden" id="user-edit-id" value="" />
+
+            <!-- Asistente de captura rápida con 1 clic -->
+            <div id="last-uid-banner" class="hidden rounded-lg bg-primary-container/15 border border-primary-container/40 p-2.5 flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2 text-body-sm text-on-surface">
+                <span class="material-symbols-outlined text-primary text-[18px]">contactless</span>
+                <span>Tarjeta no registrada escaneada en lector:</span>
+              </div>
+              <button id="btn-use-last-uid" class="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary-container font-label-interactive text-label-interactive font-semibold flex items-center gap-1.5 hover:brightness-110 transition-all" type="button">
+                <span class="material-symbols-outlined text-[16px]">bolt</span>
+                <span id="btn-use-last-uid-label">Asignar último RFID escaneado</span>
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-space-sm">
+              <div>
+                <label for="user-name-input" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">Nombre completo</label>
+                <input id="user-name-input" type="text" required placeholder="Ej. Sofía Mendoza" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md border border-surface-variant focus:border-primary-container focus:outline-none" />
+              </div>
+              <div>
+                <label for="user-username-input" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">Usuario (login)</label>
+                <input id="user-username-input" type="text" required placeholder="Ej. sofia.m" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md border border-surface-variant focus:border-primary-container focus:outline-none" />
+              </div>
+              <div>
+                <label for="user-pin-input" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">PIN / Contraseña</label>
+                <input id="user-pin-input" type="text" placeholder="Mínimo 4 caracteres (ej. 4321)" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md border border-surface-variant focus:border-primary-container focus:outline-none" />
+              </div>
+              <div>
+                <label for="user-role-select" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">Rol</label>
+                <select id="user-role-select" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md border border-surface-variant focus:border-primary-container focus:outline-none">
+                  <option value="resident">Residente (Solo su departamento)</option>
+                  <option value="admin">Administrador (Control total)</option>
+                </select>
+              </div>
+              <div id="user-dept-wrapper">
+                <label for="user-dept-select" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">Departamento asignado</label>
+                <select id="user-dept-select" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md border border-surface-variant focus:border-primary-container focus:outline-none">
+                  <option value="dpto1">Dpto 1 - Primer Piso</option>
+                  <option value="dpto2">Dpto 2 - Segundo Piso</option>
+                  <option value="dpto3">Dpto 3 - Tercer Piso</option>
+                </select>
+              </div>
+              <div id="user-rfid-wrapper">
+                <label for="user-rfid-input" class="block font-label-caps text-label-caps text-on-surface-variant uppercase mb-1">Código UID RFID exclusivo (XX XX XX XX)</label>
+                <input id="user-rfid-input" type="text" required placeholder="Ej. 5E A2 FC 06" class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest text-on-surface text-body-md font-mono uppercase border border-surface-variant focus:border-primary-container focus:outline-none" />
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between flex-wrap gap-2 pt-1">
+              <label class="inline-flex items-center gap-2 cursor-pointer text-body-md text-on-surface">
+                <input id="user-active-checkbox" type="checkbox" checked class="w-4 h-4 accent-amber-500 rounded" />
+                <span>Usuario activo (al desactivar se libera su llave RFID)</span>
+              </label>
+            </div>
+
+            <div class="flex gap-2 flex-wrap pt-1">
+              <button id="user-form-submit" class="flex-1 h-10 rounded-lg bg-primary-container text-on-primary-container font-label-interactive text-label-interactive font-semibold flex items-center justify-center gap-1.5 hover:brightness-110 transition-all" type="submit">
+                <span class="material-symbols-outlined text-[18px]">person_add</span>
+                <span id="user-form-submit-label">Crear Usuario y Sincronizar RFID</span>
+              </button>
+              <button id="btn-sync-rfid-now" class="px-3 h-10 rounded-lg bg-surface-variant hover:bg-surface-bright text-on-surface font-label-interactive text-label-interactive flex items-center gap-1.5 transition-all" type="button" title="Forzar sincronización de llaves con ESP32">
+                <span class="material-symbols-outlined text-[18px]">sync</span>
+                <span>Sincronizar ESP32</span>
+              </button>
+            </div>
+          </form>
+
+          <div id="admin-users-list" class="flex flex-col gap-2"></div>
+        </section>
       </div>
     </main>
 
@@ -660,6 +772,10 @@
         <button class="nav-tab flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-space-xs text-on-surface-variant hover:text-on-surface transition-all" data-target="section-access" type="button">
           <span class="material-symbols-outlined text-[22px]">lock_open</span>
           <span class="font-label-caps text-label-caps mt-0.5">Access</span>
+        </button>
+        <button id="nav-admin-tab" class="hidden nav-tab flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-space-xs text-on-surface-variant hover:text-on-surface transition-all" data-target="section-admin" type="button">
+          <span class="material-symbols-outlined text-[22px]">admin_panel_settings</span>
+          <span class="font-label-caps text-label-caps mt-0.5">Admin</span>
         </button>
       </div>
     </nav>

@@ -3,6 +3,8 @@ node_modules/
 npm-debug.log*
 .env
 backend/devices.json
+backend/database.json
+backend/data/
 
 # PlatformIO / ESP32
 .pio/

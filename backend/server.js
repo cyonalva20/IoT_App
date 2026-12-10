@@ -4,19 +4,35 @@ const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
 const { WebSocketServer, WebSocket } = require("ws");
+const db = require("./db");
 
 const PORT = process.env.PORT || 3000;
-const DEVICES_FILE = path.join(__dirname, "devices.json");
+const DEVICES_FILE = process.env.DATA_DIR
+  ? path.join(process.env.DATA_DIR, "devices.json")
+  : path.join(__dirname, "devices.json");
 
-// Usuarios registrados
-const USERS = {
-  dpto1: { username: "dpto1", pin: "1111", role: "owner", dept: "dpto1", label: "Dueño Dpto 1" },
-  dpto2: { username: "dpto2", pin: "2222", role: "owner", dept: "dpto2", label: "Dueño Dpto 2" },
-  dpto3: { username: "dpto3", pin: "3333", role: "owner", dept: "dpto3", label: "Dueño Dpto 3" },
-  admin: { username: "admin", pin: "0000", role: "admin", dept: "all",   label: "Administrador" }
+// Inicializar base de datos persistente y seed inicial
+db.loadDatabase();
+
+// Sesiones activas: token -> { userId, createdAt }
+const sessions = new Map();
+
+// Último UID denegado escaneado en el lector RFID (asistente de captura rápida)
+let lastDeniedRfid = {
+  uid: null,
+  timestamp: null
 };
 
-const sessions = new Map();
+// Historial reciente de eventos en memoria
+const recentEvents = [];
+const MAX_RECENT_EVENTS = 25;
+
+function pushRecentEvent(eventPayload) {
+  recentEvents.unshift(eventPayload);
+  if (recentEvents.length > MAX_RECENT_EVENTS) {
+    recentEvents.length = MAX_RECENT_EVENTS;
+  }
+}
 
 // Cargar dispositivos aprobados desde disco (persiste entre reinicios)
 function loadApprovedDevices() {
@@ -32,6 +48,8 @@ function loadApprovedDevices() {
 
 function saveApprovedDevices(data) {
   try {
+    const dir = path.dirname(DEVICES_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(DEVICES_FILE, JSON.stringify(data, null, 2));
   } catch (err) {
     console.error("[Devices] Error guardando devices.json:", err.message);
@@ -68,36 +86,97 @@ const buildingState = {
   }
 };
 
+function getSessionUser(token) {
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session) return null;
+  const user = db.getUserById(session.userId);
+  if (!user || !user.active) {
+    sessions.delete(token);
+    return null;
+  }
+  return user;
+}
+
+function toClientUser(user) {
+  return {
+    id: user.id,
+    name: user.name,
+    username: user.username,
+    role: user.role,
+    department: user.department,
+    dept: user.department || "all",
+    label: user.name,
+    active: user.active
+  };
+}
+
+function formatActorLabel(user) {
+  if (user.role === "admin") return `${user.name} (Admin)`;
+  return `${user.name} (${db.formatDepartmentLabel(user.department)})`;
+}
+
+function requireAuth(req, res, next) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const user = getSessionUser(token);
+  if (!user) {
+    return res.status(401).json({ error: "Sesión inválida o expirada" });
+  }
+  req.authToken = token;
+  req.user = user;
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.user || req.user.role !== "admin") {
+    console.warn(`[RBAC] Acceso REST denegado a ruta admin para usuario "${req.user?.username || "desconocido"}"`);
+    return res.status(403).json({ error: "Acceso denegado: se requiere rol de administrador" });
+  }
+  next();
+}
+
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "..", "frontend")));
 
+// ============================================================================
+// ENDPOINTS DE AUTENTICACIÓN
+// ============================================================================
 app.post("/api/login", (req, res) => {
-  const { username, pin } = req.body || {};
-  const user = USERS[String(username || "").toLowerCase()];
-  if (!user || user.pin !== String(pin || "")) {
-    return res.status(401).json({ error: "Usuario o PIN incorrecto" });
+  const { username, pin, password } = req.body || {};
+  const credential = pin !== undefined ? pin : password;
+  const check = db.verifyCredentials(username, credential);
+
+  if (!check.ok) {
+    if (check.reason === "inactive") {
+      return res.status(403).json({ error: "Usuario desactivado. Contacta al administrador." });
+    }
+    return res.status(401).json({ error: "Usuario o PIN/contraseña incorrecto" });
   }
 
   const token = crypto.randomBytes(24).toString("hex");
-  const sessionUser = {
-    username: user.username,
-    role: user.role,
-    dept: user.dept,
-    label: user.label
-  };
-  sessions.set(token, sessionUser);
+  sessions.set(token, {
+    userId: check.user.id,
+    createdAt: new Date().toISOString()
+  });
 
-  return res.json({ token, user: sessionUser });
+  return res.json({ token, user: toClientUser(check.user) });
+});
+
+app.get("/api/me", requireAuth, (req, res) => {
+  res.json({ user: toClientUser(req.user) });
 });
 
 app.post("/api/logout", (req, res) => {
-  const token = req.headers.authorization?.replace("Bearer ", "");
+  const token = req.headers.authorization?.replace("Bearer ", "").trim();
   if (token) sessions.delete(token);
   res.json({ ok: true });
 });
 
-// Endpoints públicos para la pantalla guiada de vinculación ESP32 (no exponen datos privados de dptos)
+// ============================================================================
+// ENDPOINTS PÚBLICOS DE VINCULACIÓN ESP32 (Asistente inicial)
+// ============================================================================
 app.get("/api/pairing/status", (_req, res) => {
   syncPendingList();
   res.json({
@@ -123,6 +202,119 @@ app.post("/api/pairing/reject", (req, res) => {
   return res.json({ ok: true });
 });
 
+// ============================================================================
+// ENDPOINTS REST DE ADMINISTRACIÓN (Solo role === 'admin')
+// ============================================================================
+app.get("/api/admin/users", requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    users: db.listUsers(),
+    lastDeniedUid: lastDeniedRfid.uid,
+    lastDeniedAt: lastDeniedRfid.timestamp,
+    esp32Online: buildingState.devices.esp32Online
+  });
+});
+
+app.post("/api/admin/users", requireAuth, requireAdmin, (req, res) => {
+  const result = db.createUser(req.body || {});
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error });
+  }
+
+  if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
+    lastDeniedRfid = { uid: null, timestamp: null };
+  }
+
+  syncRfidToEsp32();
+  broadcastToClients();
+  broadcastEventToClients({
+    level: "success",
+    message: result.user.rfid_uid
+      ? `Admin registró a ${result.user.name} (${db.formatDepartmentLabel(result.user.department)}) con RFID [${result.user.rfid_uid}]`
+      : `Admin creó usuario: ${result.user.name} (${result.user.username})`,
+    timestamp: new Date().toISOString()
+  });
+
+  return res.status(201).json({ user: result.user });
+});
+
+app.put("/api/admin/users/:id", requireAuth, requireAdmin, (req, res) => {
+  const result = db.updateUser(req.params.id, req.body || {}, req.user.id);
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error });
+  }
+
+  if (lastDeniedRfid.uid && result.user.rfid_uid === lastDeniedRfid.uid) {
+    lastDeniedRfid = { uid: null, timestamp: null };
+  }
+
+  enforceSessionsForUser(result.user.id);
+  syncRfidToEsp32();
+  broadcastToClients();
+
+  return res.json({ user: result.user });
+});
+
+app.post("/api/admin/users/:id/release-rfid", requireAuth, requireAdmin, (req, res) => {
+  const result = db.releaseUserRfid(req.params.id);
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error });
+  }
+
+  syncRfidToEsp32();
+  broadcastToClients();
+
+  if (result.releasedUid) {
+    broadcastEventToClients({
+      level: "info",
+      message: `Llave RFID [${result.releasedUid}] liberada de ${result.user.name}`,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  return res.json({ user: result.user, releasedUid: result.releasedUid });
+});
+
+app.delete("/api/admin/users/:id", requireAuth, requireAdmin, (req, res) => {
+  const targetId = Number(req.params.id);
+  const existing = db.getUserById(targetId);
+  const result = db.deleteUser(targetId, req.user.id);
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error });
+  }
+
+  enforceSessionsForUser(targetId);
+  syncRfidToEsp32();
+  broadcastToClients();
+
+  if (existing) {
+    broadcastEventToClients({
+      level: "warning",
+      message: result.releasedUid
+        ? `Admin eliminó a "${existing.name}" (RFID [${result.releasedUid}] liberada)`
+        : `Admin eliminó usuario "${existing.name}"`,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  return res.json({ ok: true, releasedUid: result.releasedUid });
+});
+
+app.get("/api/admin/rfid/last-scanned", requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    lastDeniedUid: lastDeniedRfid.uid,
+    lastDeniedAt: lastDeniedRfid.timestamp
+  });
+});
+
+app.post("/api/admin/rfid/sync", requireAuth, requireAdmin, (_req, res) => {
+  const synced = syncRfidToEsp32();
+  res.json({
+    ok: true,
+    sentToEsp32: synced,
+    count: db.getActiveAuthorizedUids().length
+  });
+});
+
 app.get("*", (_req, res) => {
   res.sendFile(path.join(__dirname, "..", "frontend", "index.html"));
 });
@@ -131,7 +323,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 let esp32Socket = null;
-const clientSockets = new Map();
+const clientSockets = new Map(); // ws -> { token, userId }
 
 function syncPendingList() {
   buildingState.devices.pending = Array.from(pendingEsp32Sockets.values()).map((d) => ({
@@ -152,36 +344,93 @@ function filterStateForUser(user) {
     allowedLights.dpto1 = { ...buildingState.lights.dpto1 };
     allowedLights.dpto2 = { ...buildingState.lights.dpto2 };
     allowedLights.dpto3 = { ...buildingState.lights.dpto3 };
-  } else if (buildingState.lights[user.dept]) {
-    allowedLights[user.dept] = { ...buildingState.lights[user.dept] };
+  } else if (user.department && buildingState.lights[user.department]) {
+    allowedLights[user.department] = { ...buildingState.lights[user.department] };
   }
 
-  return {
+  const devicesPayload =
+    user.role === "admin"
+      ? { ...buildingState.devices }
+      : {
+          esp32Online: buildingState.devices.esp32Online,
+          activeDeviceName: buildingState.devices.activeDeviceName,
+          activeDeviceId: null,
+          camIp: buildingState.devices.camIp,
+          pending: [],
+          approved: []
+        };
+
+  const payload = {
     type: "state",
+    user: toClientUser(user),
     state: {
       lights: allowedLights,
       actuators: { ...buildingState.actuators },
       security: { ...buildingState.security },
-      devices: { ...buildingState.devices }
+      devices: devicesPayload,
+      recentEvents: recentEvents.slice(0, 15)
     }
   };
+
+  if (user.role === "admin") {
+    payload.state.adminMeta = {
+      lastDeniedUid: lastDeniedRfid.uid,
+      lastDeniedAt: lastDeniedRfid.timestamp,
+      authorizedUidsCount: db.getActiveAuthorizedUids().length
+    };
+  }
+
+  return payload;
+}
+
+function enforceSessionsForUser(userId) {
+  const freshUser = db.getUserById(userId);
+  if (!freshUser || !freshUser.active) {
+    for (const [token, session] of sessions.entries()) {
+      if (session.userId === userId) {
+        sessions.delete(token);
+      }
+    }
+    for (const [ws, meta] of clientSockets.entries()) {
+      if (meta.userId === userId) {
+        clientSockets.delete(ws);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(4001, "Usuario desactivado o eliminado");
+        }
+      }
+    }
+  }
 }
 
 function broadcastToClients() {
   syncPendingList();
-  for (const [ws, user] of clientSockets.entries()) {
+  for (const [ws, meta] of clientSockets.entries()) {
+    const user = getSessionUser(meta.token);
+    if (!user) {
+      clientSockets.delete(ws);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(4001, "Sesión inválida o usuario desactivado");
+      }
+      continue;
+    }
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(filterStateForUser(user)));
     }
   }
 }
 
-function broadcastEventToClients(eventPayload) {
+function broadcastEventToClients(eventPayload, { onlyAdmin = false } = {}) {
+  if (!onlyAdmin) {
+    pushRecentEvent(eventPayload);
+  }
   const msg = JSON.stringify({ type: "event", ...eventPayload });
-  for (const [ws] of clientSockets.entries()) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(msg);
+  for (const [ws, meta] of clientSockets.entries()) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    if (onlyAdmin) {
+      const user = getSessionUser(meta.token);
+      if (!user || user.role !== "admin") continue;
     }
+    ws.send(msg);
   }
 }
 
@@ -191,6 +440,18 @@ function sendToEsp32(payload) {
     return true;
   }
   return false;
+}
+
+function syncRfidToEsp32() {
+  const uids = db.getActiveAuthorizedUids();
+  const sent = sendToEsp32({
+    type: "sync_rfid",
+    uids
+  });
+  if (sent) {
+    console.log(`[RFID] Sincronizadas ${uids.length} tarjetas autorizadas al ESP32`);
+  }
+  return sent;
 }
 
 function activateApprovedEsp32(ws, deviceId, deviceName) {
@@ -211,10 +472,13 @@ function activateApprovedEsp32(ws, deviceId, deviceName) {
     actuators: buildingState.actuators
   });
 
+  // Sincronizar inmediatamente la lista de UIDs RFID desde la base de datos
+  syncRfidToEsp32();
+
   broadcastToClients();
   broadcastEventToClients({
     level: "success",
-    message: `ESP32 "${deviceName}" conectado y autorizado`,
+    message: `ESP32 "${deviceName}" conectado y sincronizado`,
     timestamp: new Date().toISOString()
   });
 
@@ -286,20 +550,21 @@ wss.on("connection", (ws, req) => {
   }
 
   // Conexión de cliente Web / PWA
-  const user = sessions.get(token);
+  const user = getSessionUser(token);
   if (!user) {
     ws.close(4001, "Sesión inválida o expirada");
     return;
   }
 
-  clientSockets.set(ws, user);
+  const meta = { token, userId: user.id };
+  clientSockets.set(ws, meta);
   syncPendingList();
   ws.send(JSON.stringify(filterStateForUser(user)));
 
   ws.on("message", (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
-      handleClientCommand(ws, user, msg);
+      handleClientCommand(ws, meta, msg);
     } catch {
       ws.send(JSON.stringify({ type: "error", message: "Comando JSON inválido" }));
     }
@@ -309,6 +574,36 @@ wss.on("connection", (ws, req) => {
     clientSockets.delete(ws);
   });
 });
+
+function enrichRfidAccessMessage(rawMessage, { eventType = "", explicitUid = "", updateDeniedCache = false } = {}) {
+  const msgStr = String(rawMessage || "");
+  const deniedMatch = msgStr.match(/Intento RFID denegado\s*\(([0-9A-Fa-f\s:-]+)\)/i);
+  const grantedMatch = msgStr.match(/Acceso RFID concedido\s*\(([0-9A-Fa-f\s:-]+)\)/i);
+
+  if (eventType === "rfid_denied" || deniedMatch) {
+    const uid = db.normalizeUid(explicitUid || (deniedMatch ? deniedMatch[1] : ""));
+    if (uid) {
+      if (updateDeniedCache) {
+        lastDeniedRfid = { uid, timestamp: new Date().toISOString() };
+      }
+      return `Intento RFID denegado (${uid})`;
+    }
+  }
+
+  if (eventType === "rfid_granted" || grantedMatch) {
+    const uid = db.normalizeUid(explicitUid || (grantedMatch ? grantedMatch[1] : ""));
+    if (uid) {
+      const owner = db.findActiveUserByRfidUid(uid);
+      if (owner) {
+        const deptLabel = db.formatDepartmentLabel(owner.department);
+        return `Acceso RFID concedido: ${owner.name} (${deptLabel}) [${uid}]`;
+      }
+      return `Acceso RFID concedido: Tarjeta de respaldo [${uid}]`;
+    }
+  }
+
+  return msgStr;
+}
 
 function handleEsp32Message(msg) {
   if (msg.type === "esp32_state") {
@@ -338,26 +633,35 @@ function handleEsp32Message(msg) {
         buildingState.security.intruderAlert = msg.security.intruderAlert;
       }
       if (msg.security.lastAccessMessage) {
-        buildingState.security.lastAccessMessage = msg.security.lastAccessMessage;
+        const enriched = enrichRfidAccessMessage(msg.security.lastAccessMessage, {
+          updateDeniedCache: false
+        });
+        buildingState.security.lastAccessMessage = enriched;
         buildingState.security.lastAccessTime = new Date().toISOString();
       }
     }
     broadcastToClients();
   } else if (msg.type === "esp32_event") {
-    if (msg.message) {
-      buildingState.security.lastAccessMessage = msg.message;
-      buildingState.security.lastAccessTime = new Date().toISOString();
-    }
+    const enrichedMessage = enrichRfidAccessMessage(msg.message || "Evento del edificio", {
+      eventType: msg.eventType || "",
+      explicitUid: msg.uid || "",
+      updateDeniedCache: true
+    });
+
+    buildingState.security.lastAccessMessage = enrichedMessage;
+    buildingState.security.lastAccessTime = new Date().toISOString();
+
     if (typeof msg.intruderAlert === "boolean") {
       buildingState.security.intruderAlert = msg.intruderAlert;
     }
     if (typeof msg.doorOpen === "boolean") {
       buildingState.security.doorOpen = msg.doorOpen;
     }
+
     broadcastToClients();
     broadcastEventToClients({
       level: msg.level || "info",
-      message: msg.message || "Evento del edificio",
+      message: enrichedMessage,
       timestamp: buildingState.security.lastAccessTime
     });
   }
@@ -394,46 +698,62 @@ function rejectPendingDevice(deviceId) {
   }
 }
 
-function handleClientCommand(ws, user, msg) {
+function handleClientCommand(ws, meta, msg) {
   if (msg.type !== "command") return;
+  const user = getSessionUser(meta.token);
+  if (!user) {
+    ws.close(4001, "Sesión inválida o expirada");
+    return;
+  }
+
   const { action } = msg;
+  const actorLabel = formatActorLabel(user);
 
-  // Aprobar un ESP32 pendiente desde la App
-  if (action === "approve_device") {
-    const result = approvePendingDevice(msg.deviceId, user.label);
-    if (!result.ok) {
-      ws.send(JSON.stringify({ type: "error", message: result.error }));
+  // Gestión de dispositivos ESP32 (Solo Admin)
+  if (action === "approve_device" || action === "reject_device" || action === "revoke_device") {
+    if (user.role !== "admin") {
+      console.warn(`[RBAC WARNING] Usuario "${user.username}" intentó ejecutar acción administrativa "${action}"`);
+      ws.send(JSON.stringify({
+        type: "error",
+        message: "Acceso denegado: solo el administrador puede gestionar dispositivos ESP32"
+      }));
+      return;
     }
-    return;
-  }
 
-  // Rechazar un ESP32 pendiente
-  if (action === "reject_device") {
-    rejectPendingDevice(msg.deviceId);
-    return;
-  }
-
-  // Revocar permiso de un ESP32 aprobado
-  if (action === "revoke_device") {
-    const { deviceId } = msg;
-    if (approvedDevices[deviceId]) {
-      const name = approvedDevices[deviceId].deviceName;
-      delete approvedDevices[deviceId];
-      saveApprovedDevices(approvedDevices);
-      if (buildingState.devices.activeDeviceId === deviceId && esp32Socket) {
-        esp32Socket.close(4003, "Access revoked");
+    if (action === "approve_device") {
+      const result = approvePendingDevice(msg.deviceId, actorLabel);
+      if (!result.ok) {
+        ws.send(JSON.stringify({ type: "error", message: result.error }));
       }
-      broadcastToClients();
-      broadcastEventToClients({
-        level: "warning",
-        message: `Permiso revocado para "${name}"`,
-        timestamp: new Date().toISOString()
-      });
+      return;
     }
-    return;
+
+    if (action === "reject_device") {
+      rejectPendingDevice(msg.deviceId);
+      return;
+    }
+
+    if (action === "revoke_device") {
+      const { deviceId } = msg;
+      if (approvedDevices[deviceId]) {
+        const name = approvedDevices[deviceId].deviceName;
+        delete approvedDevices[deviceId];
+        saveApprovedDevices(approvedDevices);
+        if (buildingState.devices.activeDeviceId === deviceId && esp32Socket) {
+          esp32Socket.close(4003, "Access revoked");
+        }
+        broadcastToClients();
+        broadcastEventToClients({
+          level: "warning",
+          message: `Permiso revocado para "${name}" por ${actorLabel}`,
+          timestamp: new Date().toISOString()
+        });
+      }
+      return;
+    }
   }
 
-  // Control de luces (RBAC estricto)
+  // Control de luces (RBAC estricto por departamento)
   if (action === "set_light") {
     const { dept, room, state } = msg;
     const desired = Boolean(state);
@@ -450,11 +770,21 @@ function handleClientCommand(ws, user, msg) {
       return;
     }
 
-    if (user.role !== "admin" && user.dept !== dept) {
+    if (user.role !== "admin" && user.department !== dept) {
+      console.warn(
+        `[RBAC WARNING] Bloqueado set_light de "${user.username}" (rol=${user.role}, dpto=${user.department}) hacia "${dept}.${room}"`
+      );
       ws.send(JSON.stringify({
         type: "error",
-        message: "Acceso denegado: no tienes permiso para controlar otro departamento"
+        message: `Acceso denegado: tu sesión (${db.formatDepartmentLabel(user.department)}) no tiene permiso para controlar ${db.formatDepartmentLabel(dept)}`
       }));
+      const unauthorizedEvent = {
+        level: "danger",
+        message: `Intento no autorizado bloqueado: ${user.name} (${db.formatDepartmentLabel(user.department)}) intentó accionar ${db.formatDepartmentLabel(dept)}`,
+        timestamp: new Date().toISOString()
+      };
+      pushRecentEvent(unauthorizedEvent);
+      broadcastEventToClients(unauthorizedEvent, { onlyAdmin: true });
       return;
     }
 
@@ -464,6 +794,7 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
+  // Áreas comunes permitidas para residentes y admin
   if (action === "set_cochera") {
     const desired = Boolean(msg.state);
     buildingState.actuators.cocheraOpen = desired;
@@ -471,7 +802,7 @@ function handleClientCommand(ws, user, msg) {
     broadcastToClients();
     broadcastEventToClients({
       level: "info",
-      message: `${user.label} ${desired ? "abrió" : "cerró"} la cochera`,
+      message: `${actorLabel} ${desired ? "abrió" : "cerró"} la cochera`,
       timestamp: new Date().toISOString()
     });
     return;
@@ -480,11 +811,11 @@ function handleClientCommand(ws, user, msg) {
   if (action === "set_cerrojo") {
     const desired = Boolean(msg.state);
     buildingState.actuators.cerrojoUnlocked = desired;
-    sendToEsp32({ type: "cmd", action: "set_cerrojo", state: desired, actor: user.label });
+    sendToEsp32({ type: "cmd", action: "set_cerrojo", state: desired, actor: actorLabel });
     broadcastToClients();
     broadcastEventToClients({
       level: "info",
-      message: `${user.label} ${desired ? "desbloqueó" : "bloqueó"} la puerta principal`,
+      message: `${actorLabel} ${desired ? "desbloqueó" : "bloqueó"} la puerta principal`,
       timestamp: new Date().toISOString()
     });
     return;
@@ -492,9 +823,9 @@ function handleClientCommand(ws, user, msg) {
 
   if (action === "silence_alarm") {
     buildingState.security.intruderAlert = false;
-    buildingState.security.lastAccessMessage = `Alarma silenciada por ${user.label}`;
+    buildingState.security.lastAccessMessage = `Alarma silenciada por ${actorLabel}`;
     buildingState.security.lastAccessTime = new Date().toISOString();
-    sendToEsp32({ type: "cmd", action: "silence_alarm", actor: user.label });
+    sendToEsp32({ type: "cmd", action: "silence_alarm", actor: actorLabel });
     broadcastToClients();
     broadcastEventToClients({
       level: "warning",
@@ -504,7 +835,16 @@ function handleClientCommand(ws, user, msg) {
     return;
   }
 
+  // Configuración de IP de cámara del sistema (Solo Admin)
   if (action === "set_cam_ip") {
+    if (user.role !== "admin") {
+      console.warn(`[RBAC WARNING] Usuario "${user.username}" intentó cambiar camIp`);
+      ws.send(JSON.stringify({
+        type: "error",
+        message: "Acceso denegado: solo el administrador puede modificar la IP de cámara del sistema"
+      }));
+      return;
+    }
     buildingState.devices.camIp = String(msg.camIp || "").trim();
     broadcastToClients();
   }
@@ -513,5 +853,6 @@ function handleClientCommand(ws, user, msg) {
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`==================================================`);
   console.log(` SmartTower IoT Server ejecutándose en puerto ${PORT}`);
+  console.log(` Base de datos: ${db.DB_FILE}`);
   console.log(`==================================================`);
 });

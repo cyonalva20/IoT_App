@@ -94,6 +94,11 @@ unsigned long lcdTempDuration = 0;
 String lcdCurrentLine1 = "";
 String lcdCurrentLine2 = "";
 
+// Caché dinámica de tarjetas RFID autorizadas (sincronizada por WS y persistida en NVS)
+constexpr size_t MAX_AUTHORIZED_UIDS = 64;
+String authorizedUids[MAX_AUTHORIZED_UIDS];
+size_t authorizedUidCount = 0;
+
 // RFID & Red
 unsigned long lastRfidPoll = 0;
 unsigned long lastWifiCheck = 0;
@@ -109,8 +114,10 @@ void startBuzzerPattern(BuzzerMode mode);
 void showLcdMessage(const String& line1, const String& line2, unsigned long tempDurationMs = 0);
 void refreshIdleLcd();
 void sendFullStateToServer();
-void sendEventToServer(const char* level, const String& message);
+void sendEventToServer(const char* level, const String& message, const String& uid = "", const char* eventType = "");
 void handleServerCommand(const JsonDocument& doc);
+void loadRfidCacheFromNvs();
+void saveRfidCacheToNvs();
 
 // ============================================================================
 // UTILIDADES DE HARDWARE
@@ -355,9 +362,61 @@ void updateReedSwitch(unsigned long now) {
   }
 }
 
+String normalizeUidString(const String& raw) {
+  String out = raw;
+  out.trim();
+  out.toUpperCase();
+  return out;
+}
+
+void loadRfidCacheFromNvs() {
+  authorizedUidCount = 0;
+  prefs.begin("rfid_cache", false);
+  bool hasSynced = prefs.getBool("synced", false);
+
+  if (hasSynced) {
+    String rawList = prefs.getString("uids", "");
+    int start = 0;
+    while (start < (int)rawList.length() && authorizedUidCount < MAX_AUTHORIZED_UIDS) {
+      int sep = rawList.indexOf('|', start);
+      String token = (sep == -1) ? rawList.substring(start) : rawList.substring(start, sep);
+      token = normalizeUidString(token);
+      if (token.length() > 0) {
+        authorizedUids[authorizedUidCount++] = token;
+      }
+      if (sep == -1) break;
+      start = sep + 1;
+    }
+    Serial.printf("[RFID] Cargadas %u tarjetas autorizadas desde cache NVS.\n", (unsigned)authorizedUidCount);
+  } else {
+    for (size_t i = 0; i < AUTHORIZED_UID_COUNT && authorizedUidCount < MAX_AUTHORIZED_UIDS; i++) {
+      String token = normalizeUidString(String(AUTHORIZED_UIDS[i]));
+      if (token.length() > 0) {
+        authorizedUids[authorizedUidCount++] = token;
+      }
+    }
+    Serial.printf("[RFID] Sin cache NVS previo. Cargadas %u tarjetas de respaldo (config.h).\n", (unsigned)authorizedUidCount);
+  }
+
+  prefs.end();
+}
+
+void saveRfidCacheToNvs() {
+  String joined = "";
+  for (size_t i = 0; i < authorizedUidCount; i++) {
+    if (i > 0) joined += "|";
+    joined += authorizedUids[i];
+  }
+
+  prefs.begin("rfid_cache", false);
+  prefs.putBool("synced", true);
+  prefs.putString("uids", joined);
+  prefs.end();
+}
+
 bool isUidAuthorized(const String& uid) {
-  for (size_t i = 0; i < AUTHORIZED_UID_COUNT; i++) {
-    if (uid.equalsIgnoreCase(AUTHORIZED_UIDS[i])) {
+  for (size_t i = 0; i < authorizedUidCount; i++) {
+    if (uid.equalsIgnoreCase(authorizedUids[i])) {
       return true;
     }
   }
@@ -401,14 +460,14 @@ void updateRfid(unsigned long now) {
     rfidUnlockTime = now;
 
     state.lastAccessMessage = "Acceso RFID concedido (" + uid + ")";
-    sendEventToServer("success", state.lastAccessMessage);
+    sendEventToServer("success", state.lastAccessMessage, uid, "rfid_granted");
     sendFullStateToServer();
   } else {
     startBuzzerPattern(BUZZER_DENIED);
     showLcdMessage("Acceso Denegado", "Tarjeta invalida", 2500);
 
     state.lastAccessMessage = "Intento RFID denegado (" + uid + ")";
-    sendEventToServer("warning", state.lastAccessMessage);
+    sendEventToServer("warning", state.lastAccessMessage, uid, "rfid_denied");
     sendFullStateToServer();
   }
 
@@ -457,7 +516,7 @@ void sendFullStateToServer() {
   webSocket.sendTXT(out);
 }
 
-void sendEventToServer(const char* level, const String& message) {
+void sendEventToServer(const char* level, const String& message, const String& uid, const char* eventType) {
   if (!wsConnected) return;
 
   JsonDocument doc;
@@ -466,6 +525,12 @@ void sendEventToServer(const char* level, const String& message) {
   doc["message"] = message;
   doc["doorOpen"] = state.doorOpen;
   doc["intruderAlert"] = state.intruderAlert;
+  if (uid.length() > 0) {
+    doc["uid"] = uid;
+  }
+  if (eventType != nullptr && eventType[0] != '\0') {
+    doc["eventType"] = eventType;
+  }
 
   String out;
   serializeJson(doc, out);
@@ -496,6 +561,23 @@ void handleServerCommand(const JsonDocument& doc) {
 
   if (type == "pending_approval") {
     showLcdMessage("Esperando", "Permiso en App", 4000);
+    return;
+  }
+
+  if (type == "sync_rfid") {
+    if (!doc["uids"].isNull()) {
+      JsonArrayConst uidsArray = doc["uids"].as<JsonArrayConst>();
+      authorizedUidCount = 0;
+      for (JsonVariantConst item : uidsArray) {
+        if (authorizedUidCount >= MAX_AUTHORIZED_UIDS) break;
+        String uid = normalizeUidString(item.as<String>());
+        if (uid.length() > 0) {
+          authorizedUids[authorizedUidCount++] = uid;
+        }
+      }
+      saveRfidCacheToNvs();
+      Serial.printf("[RFID] Sincronizadas %u tarjetas desde servidor y guardadas en NVS.\n", (unsigned)authorizedUidCount);
+    }
     return;
   }
 
@@ -554,14 +636,19 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
       wsConnected = false;
+      Serial.println("[WS] Desconectado del servidor");
       refreshIdleLcd();
       break;
 
     case WStype_CONNECTED:
       wsConnected = true;
-      Serial.println("[WS] Conectado al servidor");
+      Serial.println("[WS] Conectado al servidor!");
       refreshIdleLcd();
       sendFullStateToServer();
+      break;
+
+    case WStype_ERROR:
+      Serial.println("[WS] Error en conexion SSL/WebSocket");
       break;
 
     case WStype_TEXT: {
@@ -671,7 +758,8 @@ void setup() {
   lcd.backlight();
   showLcdMessage("Smart Building", "Iniciando...");
 
-  // 3. Inicializar SPI y RC522
+  // 3. Inicializar SPI, RC522 y caché local de tarjetas RFID (NVS o respaldo config.h)
+  loadRfidCacheFromNvs();
   SPI.begin(PIN_RFID_SCK, PIN_RFID_MISO, PIN_RFID_MOSI, PIN_RFID_SS);
   mfrc522.PCD_Init();
   Serial.println("[RFID] RC522 listo");
@@ -696,6 +784,8 @@ void setup() {
   String macId = WiFi.macAddress();
   macId.replace(":", "");
   String wsPath = "/?client=esp32&deviceId=" + macId + "&deviceName=" + urlEncodeSimple(cfgDeviceName);
+
+  Serial.printf("[DEBUG] Host: '%s' | Puerto: %d | SSL: %d\n", cfgWsHost.c_str(), cfgWsPort, cfgUseSsl);
 
   if (cfgUseSsl) {
     webSocket.beginSSL(cfgWsHost.c_str(), cfgWsPort, wsPath.c_str());

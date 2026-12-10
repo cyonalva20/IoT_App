@@ -1,4 +1,4 @@
-const CACHE_NAME = "smart-building-v1";
+const CACHE_NAME = "smart-building-v3";
 const STATIC_ASSETS = ["/", "/index.html", "/css/styles.css", "/js/app.js", "/manifest.json"];
 
 self.addEventListener("install", (event) => {

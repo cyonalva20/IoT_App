@@ -1,8 +1,8 @@
 #ifndef CAM_CONFIG_H
 #define CAM_CONFIG_H
 
-#define WIFI_SSID       "TU_RED_WIFI"
-#define WIFI_PASSWORD   "TU_PASSWORD_WIFI"
+#define WIFI_SSID       "Redmi Note 13"
+#define WIFI_PASSWORD   "1234567890"
 
 // Resolución recomendada para streaming fluido en maqueta (VGA = 640x480)
 #define CAM_FRAME_SIZE  FRAMESIZE_VGA

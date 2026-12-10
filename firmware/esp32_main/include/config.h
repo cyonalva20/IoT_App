@@ -79,11 +79,11 @@
 // ============================================================================
 // Nota: Al acercar cualquier tarjeta al lector, su UID se imprimirá en el
 // Monitor Serie (115200 baud) para que puedas agregarlo aquí fácilmente.
-static const char* AUTHORIZED_UIDS[] = {
-    "A1 B2 C3 D4",
-    "12 34 56 78",
-    "DE AD BE EF"
+// Tarjetas RFID autorizadas (solo 2 de 3)
+const char* AUTHORIZED_UIDS[] = {
+  "60 19 5D 1B",
+  "45 FA 97 AC"
 };
-static const size_t AUTHORIZED_UID_COUNT = sizeof(AUTHORIZED_UIDS) / sizeof(AUTHORIZED_UIDS[0]);
+const size_t AUTHORIZED_UID_COUNT = sizeof(AUTHORIZED_UIDS) / sizeof(AUTHORIZED_UIDS[0]);
 
 #endif // CONFIG_H
